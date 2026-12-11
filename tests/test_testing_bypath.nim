@@ -13,7 +13,7 @@ when defined(posix):
   import unittest2
   import results
   import logos_sdk_common/base/entry
-  import logos_sdk_common/testing/[bypath, freshthread, kitruntime]
+  import logos_sdk_common/testing/[bypath, freshthread, kitruntime, routerefusal]
   import logos_sdk/testing/kitbuild
   import logos_sdk/testing/generated/[ledger_module_types, meter_module_types]
 
@@ -197,6 +197,34 @@ when defined(posix):
     discard l.call("probe", probe(18))
     echo "returned"
 
+  proc askSelf(arg: pointer) {.cdecl.} =
+    ## `get_self` through lcn-conform's route-refusing binding, from a thread
+    ## the test image never saw.
+    var outBuf: ptr UncheckedArray[uint8] = nil
+    var outLen: csize_t = 0
+    var empty = [0xA0'u8]
+    discard refusingBinding.vtable.call(
+      addr refusingBinding,
+      "get_self",
+      cast[ptr UncheckedArray[uint8]](addr empty[0]),
+      1,
+      addr outBuf,
+      addr outLen,
+    )
+
+  childCase "refused under lcn-conform's binding":
+    # The same kit and probe as "refused", with the binding lcn-conform's
+    # runner gives a module (Fable's conform-route-refusal decision B1).
+    let dir = stateDirFor("refused-conform")
+    writeFile(dir / "route.cmd", repeat("00", 32) & "\na0\n")
+    var l = started(ledgerLib(), refusingInput(stateDir = cstring(dir)))
+    let o = l.call("probe", probe(18))
+    need(o.status.isOk, $o.code)
+    let note = LedgerProbeResponse.decode(o.response).get.note
+    echo "returned: " & note & ", refused " & $routeRequestsRefused()
+    discard onFreshThread(askSelf, nil)
+    echo "get_self returned"
+
   childCase "in flight at destroy":
     var l = started(ledgerLib())
     discard l.submit("wait", wait(1, 3000))
@@ -318,6 +346,14 @@ when defined(posix):
       check c.signal == int(SIGABRT) and "returned" notin c.output
       check "kitruntime: the kit called Runtime Control's " in c.output
       check ", which this stand-in does not serve" in c.output
+
+    test "lcn-conform's binding: the same kit's route request is refused NOT_READY and it goes on; get_self still ends the child by SIGABRT, named on stderr":
+      let c = run("refused under lcn-conform's binding")
+      check c.signal == int(SIGABRT)
+      check "returned: open NOT_READY, refused 1" in c.output
+      check "routerefusal: the module called Runtime Control's call(get_self)" in
+        c.output
+      check "get_self returned" notin c.output
 
     test "before destroy: an invocation still in flight past the bound fails the case first":
       let c = run("in flight at destroy")
