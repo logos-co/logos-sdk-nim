@@ -10,6 +10,8 @@
 ## - `leak`: as `thread`, but `destroyModule` leaves the thread asking.
 ## - `sleepy`: as `thread`, but the thread sleeps 5 s between requests and
 ##   `destroyModule` waits for it to wake.
+## - `lazy`: init asks for nothing; the first `read` asks once, itself, after
+##   the row's first wait (Fable's conform-route-refusal code review, R1).
 ## - no file, or anything else: it asks for no route.
 ##
 ## While it waits, `read` answers LOGOS_OK with the label `waiting` and the
@@ -29,6 +31,7 @@ type
     notready
     leak
     sleepy
+    lazy
 
   Waiting = object ## shared with the asking thread; never freed by a `leak`
     stop: Atomic[bool]
@@ -43,6 +46,7 @@ type
 
   RouteWait* = ref object
     mode: Mode
+    services: ModuleServices ## `lazy`'s, for its one request
     waiting: ptr Waiting
     asker: ptr Thread[Asker] ## shared: a `leak` leaves it running
 
@@ -66,6 +70,7 @@ proc modeOf(stateDir: Opt[string]): Mode =
   of "notready": notready
   of "leak": leak
   of "sleepy": sleepy
+  of "lazy": lazy
   else: none
 
 proc ask(services: ModuleServices, w: ptr Waiting): Result[void, InvocationFailure] =
@@ -94,10 +99,10 @@ proc asking(a: Asker) {.thread.} =
 proc initModule(
     _: type RouteWait, init: ModuleInit
 ): Result[RouteWait, InvocationFailure] =
-  let m = RouteWait(mode: modeOf(init.stateDir))
+  let m = RouteWait(mode: modeOf(init.stateDir), services: init.services)
   m.waiting = createShared(Waiting)
   case m.mode
-  of none:
+  of none, lazy:
     discard
   of fail:
     ?ask(init.services, m.waiting)
@@ -130,6 +135,8 @@ proc `read`(
     m: RouteWait, request: MeterReadRequest
 ): Result[MeterReadResponse, InvocationFailure] =
   let c = request.channel
+  if m.mode == lazy and m.waiting.asked.load == 0:
+    discard ask(m.services, m.waiting) # refused: it answers `waiting`
   if m.mode != none and not m.waiting.routed.load:
     if m.mode == notready:
       return err(failure(ecNotReady, "waiting for its route"))

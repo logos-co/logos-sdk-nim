@@ -253,24 +253,47 @@ else:
       )
       check allPass(asksFromItsThread)
 
-    test "a module that asks for no route is not applicable, which is not a pass; control: one that asks passes":
+    test "a module that asks for no route is not applicable, which is not a pass, and runs once; control: one that asks passes":
       let rows = refusal(refusalRows(""))
       check rows.len == RefusalCodes.len
-      check rows.allIt(
-        it.status == rsSkip and it.detail == "not applicable: no route request"
-      )
+      check rows.allIt(it.status == rsSkip and it.refused == 0)
+      # [Fable's code review R1, C2] Not watched after destroy, and the
+      # second code's row is the first's.
+      check rows[0].detail ==
+        "not applicable: no route request within 2000 ms of _MODULE_init"
+      check rows[1].detail ==
+        "not applicable: as route_refusal[NOT_READY], which saw no route request " &
+        "at all; not run again"
+      check allPass(asksFromItsThread)
+
+    test "a module whose first route request comes after the row's first wait is not applicable, and the row says one came later; control: one that asks from _MODULE_init passes (R1)":
+      let rows = refusal(refusalRows("lazy"))
+      check rows.len == RefusalCodes.len
+      for r in rows:
+        check r.status == rsSkip
+        check r.refused == 1
+        check r.unchecked == 0
+        check r.detail ==
+          "not applicable: no route request within 2000 ms of _MODULE_init; 1 came " &
+          "later, so checks 2, 3 and 4 do not hold it"
       check allPass(asksFromItsThread)
 
   # The `init` row's item 7 (Fable's chat-module-one-per-process decision
   # N1-N3): four inits started together; in the declared one-instance mode,
   # exactly one of them succeeds.
 
-  proc initRow(lib: string, oneInstance: bool): RowResult =
+  proc initRow(lib: string, oneInstance: bool, guard = ""): RowResult =
+    var dir = ""
+    if guard.len > 0:
+      dir = scratchBase() / ("init_guard_" & guard)
+      createDir(dir)
+      writeFile(dir / "instance.guard", guard & "\n")
     let rows = runCheckSuite(
       CheckConfig(
         libPath: lib,
         moduleName: "meter_module",
         descPath: commonGenDir / "meter_module.lcnbd",
+        stateDir: dir,
         onlyRows: @["init"],
         deadlineMs: 60_000,
         oneInstance: oneInstance,
@@ -302,3 +325,9 @@ else:
       let plain = initRow(oneInstancePath, oneInstance = false)
       check plain.status == rsFail
       check "concurrent init failed" in plain.detail
+
+    test "a one-instance kit whose guard is not atomic fails the declared mode: the four inits overlap; control: the kit with its compare-and-swap passes (R3)":
+      let racy = initRow(oneInstancePath, oneInstance = true, guard = "racy")
+      check racy.status == rsFail
+      check "more than one of 4 concurrent inits succeeded" in racy.detail
+      check initRow(oneInstancePath, oneInstance = true).status == rsPass
