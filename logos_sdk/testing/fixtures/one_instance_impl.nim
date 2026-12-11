@@ -8,7 +8,7 @@
 ## answers as `meter_impl`'s default channel does: `ch<c>`, value `10 c`.
 ##
 ## With `racy` in the file `instance.guard` in its state directory, the
-## guard is not atomic: it reads the flag, sleeps 50 ms, then sets it. Inits
+## guard is not atomic: it reads the flag, sleeps 300 ms, then sets it. Inits
 ## one after another still see one live instance; inits that overlap all
 ## succeed. It is the control for item 7's inits started together (Fable's
 ## conform-route-refusal code review, R3).
@@ -36,7 +36,7 @@ proc initModule(
   if racy(init.stateDir):
     if live.load:
       return err(moduleError(refused))
-    sleep(50)
+    sleep(300) # wide, so four inits started together overlap on a loaded runner
     live.store(true)
     return ok(OneInstance())
   var free = false
