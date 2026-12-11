@@ -50,6 +50,9 @@ else:
     )
     routeWaitPath =
       buildKitLibrary("route_wait_impl.nim", "cfroutewait", exports = "meter_module")
+    oneInstancePath = buildKitLibrary(
+      "one_instance_impl.nim", "cfoneinstance", exports = "meter_module"
+    )
     metricsOnlyDesc = writeTempDesc(
       "metrics_only_module",
       describe(
@@ -257,3 +260,45 @@ else:
         it.status == rsSkip and it.detail == "not applicable: no route request"
       )
       check allPass(asksFromItsThread)
+
+  # The `init` row's item 7 (Fable's chat-module-one-per-process decision
+  # N1-N3): four inits started together; in the declared one-instance mode,
+  # exactly one of them succeeds.
+
+  proc initRow(lib: string, oneInstance: bool): RowResult =
+    let rows = runCheckSuite(
+      CheckConfig(
+        libPath: lib,
+        moduleName: "meter_module",
+        descPath: commonGenDir / "meter_module.lcnbd",
+        onlyRows: @["init"],
+        deadlineMs: 60_000,
+        oneInstance: oneInstance,
+      )
+    )
+    for r in rows:
+      checkpoint $oneInstance & ": " & r.row & " [" & $r.status & "]: " & r.detail
+      if r.row == "init":
+        return r
+    RowResult(row: "init", status: rsFail, detail: "no init row")
+
+  suite "lcn-conform init row, item 7: inits started together, and the declared one-instance mode [IMPL]":
+    test "an ordinary kit passes item 7 with its four inits started together; control: it fails in the declared one-instance mode":
+      let plain = initRow(meterPath, oneInstance = false)
+      check plain.status == rsPass
+      check "item 7: 4 inits started together, 4 distinct contexts" in plain.detail
+      let declared = initRow(meterPath, oneInstance = true)
+      check declared.status == rsFail
+      check "more than one of 4 concurrent inits succeeded" in declared.detail
+
+    test "a one-instance kit passes in the declared mode, and the report says so; control: it fails in the default mode":
+      let declared = initRow(oneInstancePath, oneInstance = true)
+      check declared.status == rsPass
+      check "item 7 in the declared one-instance mode (--one-instance): 1 of 4" in
+        declared.detail
+      check "one instance per process: another instance of this module lives" in
+        declared.detail
+      check "the live context answered read (valid vector" in declared.detail
+      let plain = initRow(oneInstancePath, oneInstance = false)
+      check plain.status == rsFail
+      check "concurrent init failed" in plain.detail
