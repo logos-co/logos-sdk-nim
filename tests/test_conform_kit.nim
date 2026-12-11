@@ -11,7 +11,7 @@ when not defined(posix):
     test "skipped on non-POSIX":
       skip()
 else:
-  import std/os
+  import std/[os, sequtils, strutils]
   import unittest2
   import results
   import logos_sdk_common/codegen/describe
@@ -48,6 +48,8 @@ else:
     probePath = buildKitLibrary(
       "conform_probe_impl.nim", "cfprobe", exports = "conform_probe_module"
     )
+    routeWaitPath =
+      buildKitLibrary("route_wait_impl.nim", "cfroutewait", exports = "meter_module")
     metricsOnlyDesc = writeTempDesc(
       "metrics_only_module",
       describe(
@@ -170,3 +172,88 @@ else:
         runColoadSuite(meterPath, "meter_module", shapesPath, "shapes_module"),
         ["coload[A->B]", "coload[B->A]"],
       )
+
+  # `route_refusal` (Fable's conform-route-refusal decision §4): the row's own
+  # tests, each with a control. `route_wait_impl` asks for a route as its
+  # state directory's `route.mode` says.
+
+  proc refusalRows(mode: string): seq[RowResult] =
+    let dir = scratchBase() / ("route_refusal_" & (if mode.len > 0: mode else: "none"))
+    createDir(dir)
+    if mode.len > 0:
+      writeFile(dir / "route.mode", mode & "\n")
+    result = runCheckSuite(
+      CheckConfig(
+        libPath: routeWaitPath,
+        moduleName: "meter_module",
+        descPath: commonGenDir / "meter_module.lcnbd",
+        stateDir: dir,
+        onlyRows: @["route_refusal"],
+        deadlineMs: 60_000,
+      )
+    )
+    for r in result:
+      checkpoint mode & ": " & r.row & " [" & $r.status & "]: " & r.detail
+
+  proc refusal(rows: seq[RowResult]): seq[RowResult] =
+    for r in rows:
+      if r.row.startsWith("route_refusal["):
+        result.add(r)
+
+  proc allFail(rows: seq[RowResult], why: varargs[string]): bool =
+    ## Both codes' rows failed, each naming one of `why`.
+    let r = refusal(rows)
+    if r.len != RefusalCodes.len:
+      return false
+    for x in r:
+      if x.status != rsFail:
+        return false
+      var named = false
+      for w in why:
+        if w in x.detail:
+          named = true
+      if not named:
+        return false
+    true
+
+  proc allPass(rows: seq[RowResult]): bool =
+    let r = refusal(rows)
+    r.len == RefusalCodes.len and r.allIt(it.status == rsPass and it.refused > 0)
+
+  let asksFromItsThread = refusalRows("thread")
+
+  suite "lcn-conform route_refusal: a module whose route requests are refused (Fable's conform-route-refusal decision) [IMPL]":
+    test "a module that asks from its own thread in _MODULE_init passes, with NOT_READY and with NOT_AUTHORISED; control: one whose destroy sleeps out its wait fails check 4":
+      check allPass(asksFromItsThread)
+      for r in refusal(asksFromItsThread):
+        check "checks 2 and 3 on 1 of 1 declared method(s)" in r.detail
+        check "(1 answer(s) checked against the description)" in r.detail
+        check "not counted as passed" notin r.detail
+        check r.unchecked == 0
+        check "no request in the 2000 ms after _MODULE_destroy" in r.detail
+      check refusedTotal(asksFromItsThread) > 0
+      check allFail(refusalRows("sleepy"), "past its deadline: _MODULE_destroy")
+
+    test "a module that fails _MODULE_init on the refusal fails check 1; control: the module that asks from its thread passes it":
+      check allFail(refusalRows("fail"), "check 1: _MODULE_init failed")
+      check allPass(asksFromItsThread)
+
+    test "a module that answers NOT_READY from a method while it waits fails check 3; control: one that answers LOGOS_OK with `waiting` passes":
+      check allFail(refusalRows("notready"), "check 3: read answered NOT_READY")
+      check allPass(asksFromItsThread)
+
+    test "a module that leaves its thread asking after _MODULE_destroy fails check 5; control: one that joins it passes":
+      check allFail(
+        refusalRows("leak"),
+        "after its _MODULE_destroy returned",
+        "still inside the binding when _MODULE_destroy returned",
+      )
+      check allPass(asksFromItsThread)
+
+    test "a module that asks for no route is not applicable, which is not a pass; control: one that asks passes":
+      let rows = refusal(refusalRows(""))
+      check rows.len == RefusalCodes.len
+      check rows.allIt(
+        it.status == rsSkip and it.detail == "not applicable: no route request"
+      )
+      check allPass(asksFromItsThread)
