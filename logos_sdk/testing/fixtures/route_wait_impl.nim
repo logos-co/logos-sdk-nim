@@ -8,8 +8,13 @@
 ## - `fail`: init asks once, itself, and fails on the refusal.
 ## - `notready`: as `thread`, and `read` answers NOT_READY while it waits.
 ## - `leak`: as `thread`, but `destroyModule` leaves the thread asking.
-## - `sleepy`: as `thread`, but the thread sleeps 5 s between requests and
-##   `destroyModule` waits for it to wake.
+## - `sleepy`: as `thread`, but the thread sleeps 20 s between requests and
+##   `destroyModule` waits for it to wake. Its destroy lasts 20 s less the
+##   time from the last refusal to destroy's start (0.5 s under a sanitizer
+##   on a fast host, more on a CI runner). That outlasts the row's 2 s bound
+##   for any gap below 18 s, where a 5 s sleep could end with it, and stays
+##   10 s clear of bypath's 30 s entry deadline, the bound destroy gets when
+##   the first request came too late for the row's first wait.
 ## - `lazy`: init asks for nothing; the first `read` asks once, itself, after
 ##   the row's first wait (Fable's conform-route-refusal code review, R1).
 ## - no file, or anything else: it asks for no route.
@@ -110,7 +115,7 @@ proc initModule(
     let a = Asker(
       services: init.services,
       waiting: m.waiting,
-      pauseMs: (if m.mode == sleepy: 5_000 else: 100),
+      pauseMs: (if m.mode == sleepy: 20_000 else: 100),
       woken: m.mode != sleepy,
     )
     m.asker = createShared(Thread[Asker])

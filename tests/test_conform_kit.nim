@@ -236,6 +236,9 @@ else:
         check "no request in the 2000 ms after _MODULE_destroy" in r.detail
       check refusedTotal(asksFromItsThread) > 0
       check allFail(refusalRows("sleepy"), "past its deadline: _MODULE_destroy")
+      # `sleepy`'s destroy lasts about 20 s, so it fails check 4 only while the
+      # bound stays far below that; a raised bound would no longer show here.
+      check RefusalDestroyMs == 2_000
 
     test "a module that fails _MODULE_init on the refusal fails check 1; control: the module that asks from its thread passes it":
       check allFail(refusalRows("fail"), "check 1: _MODULE_init failed")
