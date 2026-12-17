@@ -601,6 +601,46 @@ suite "ifc.kit: dispatch (INTERFACE §2.6, §2.7, §4.5, App A.3) [IMPL]":
       check m.reads.load == 0
     meterDestroy(ctx)
 
+  test "[IMPL-DECISION G1074] [IMPL-DECISION G278] an unknown key enters the detail's path only as UTF-8 text without U+0000: the kit's check is common's":
+    # The kit's request check builds its INVALID_PARAMS detail through
+    # common's `checkParams` (`checkedRequest`), so the generated dispatch
+    # gives the detail common v0.1.13 writes: a key that is not valid text, or
+    # holds U+0000, stops the path at the map.
+    let ctx = newMeter(input())
+    func before(x, y: seq[byte]): bool =
+      # Deterministic order: the encoded keys, byte by byte (RFC 8949 §4.2.1).
+      for i in 0 ..< min(x.len, y.len):
+        if x[i] != y[i]:
+          return x[i] < y[i]
+      x.len < y.len
+
+    proc detailFor(key: CborValue): Opt[seq[byte]] =
+      var es = @[(cbor("channel"), cbor(4'u64)), (key, cbor(0'u64))]
+      if encodeCbor(key).before(encodeCbor(cbor("channel"))):
+        es.reverse()
+      let c = meterCall(ctx, "read", encodeCbor(cborMap(es)))
+      check c.code == ecInvalidParams
+      c.status.error.detail
+
+    check detailFor(cbor("zz")) ==
+      Opt.some(invalidParamsDetail(iprSchemaMismatch, Opt.some(@[cbor("zz")])))
+    for key in [
+      cbor("a\0b"),
+      CborValue(kind: ckText, text: "a\xff"),
+      cbor(0'u64),
+      cbor(-1'i64),
+      cbor(@[0x7a'u8, 0x7a]),
+      cbor(false),
+      cborArray(cborArray()),
+      cborMap(),
+    ]:
+      checkpoint $encodeCbor(key)
+      check detailFor(key) ==
+        Opt.some(invalidParamsDetail(iprSchemaMismatch, Opt.some(newSeq[CborValue]())))
+    withInstance(ctx, Meter, m):
+      check m.reads.load == 0
+    meterDestroy(ctx)
+
   test "a handler's failure, an invalid response and an invalid failure":
     let ctx = newMeter(input())
     let failed = meterCall(ctx, "read", read(13))
