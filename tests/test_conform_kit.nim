@@ -233,7 +233,7 @@ else:
         check "(1 answer(s) checked against the description)" in r.detail
         check "not counted as passed" notin r.detail
         check r.unchecked == 0
-        check "no request in the 2000 ms after _MODULE_destroy" in r.detail
+        check "no request in the " & $LateAskMs & " ms after _MODULE_destroy" in r.detail
       check refusedTotal(asksFromItsThread) > 0
       check allFail(refusalRows("sleepy"), "past its deadline: _MODULE_destroy")
       # `sleepy`'s destroy lasts about 20 s, so it fails check 4 only while the
@@ -263,7 +263,7 @@ else:
       # [Fable's code review R1, C2] Not watched after destroy, and the
       # second code's row is the first's.
       check rows[0].detail ==
-        "not applicable: no route request within 2000 ms of _MODULE_init"
+        "not applicable: no route request within " & $FirstAskMs & " ms of _MODULE_init"
       check rows[1].detail ==
         "not applicable: as route_refusal[NOT_READY], which saw no route request " &
         "at all; not run again"
@@ -277,8 +277,8 @@ else:
         check r.refused == 1
         check r.unchecked == 0
         check r.detail ==
-          "not applicable: no route request within 2000 ms of _MODULE_init; 1 came " &
-          "later, so checks 2, 3 and 4 do not hold it"
+          "not applicable: no route request within " & $FirstAskMs &
+          " ms of _MODULE_init; 1 came later, so checks 2, 3 and 4 do not hold it"
       check allPass(asksFromItsThread)
 
   # The `init` row's item 7 (Fable's chat-module-one-per-process decision
