@@ -1,5 +1,8 @@
 # logos-sdk-nim
 
+> [!WARNING]
+> **Provisional Spec Overlay (`D32` — `shared-module-host`):** `master` (`v0.3.0-rc`) builds on `logos-sdk-common` with published specs at `6cac8335` plus `spec/overlay/shared-module-host.patch` (proposed amendment `logos-lips` `98328ef0`, awaiting spec-owner acceptance). Builds from `master` do **not** conform to the published `6cac8335` contracts until the amendment is accepted. Conformant `6cac8335` releases live on `release/v0.2.x`.
+
 Layer 1 (Nim) of the Logos Core implementation: the Nim module kit (`logos_sdk/kit` and `logos_sdk/confined`), typed call helpers (`callsgen`), Nim type/codec emitters (`nimgen`), and `lcn-gen`.
 
 The language-neutral Logos Core base (deterministic CBOR, BLAKE3, cdCDDLe, hash profile, commitment model, INTERFACE acceptance & C mapping, `lcn-common`, `spectrace`, and shared Nix/lint tooling) lives in `logos-sdk-common`.
