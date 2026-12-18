@@ -1,7 +1,7 @@
 {
   "bearssl": {
-    "hash": "sha256-1RFWgFNGfwS03GVwZzpG2St7l/LYjuL9wyfNG6h4ZDM=",
-    "rev": "b6c9a38964a574f6bc51f69efaf8fb2fedea905e",
+    "hash": "sha256-8++X6drA9lGoli1FkFj5JYq6LMT17I1EQshv3f+BrK0=",
+    "rev": "6a98e65d6860971a4b5e7672a5c5ad8a737d5ef8",
     "url": "https://github.com/status-im/nim-bearssl"
   },
   "chronos": {
@@ -10,9 +10,14 @@
     "url": "https://github.com/status-im/nim-chronos"
   },
   "httputils": {
-    "hash": "sha256-XMmeqfMUWLafXM67bQElYgAOaPz9hhIM/bZOUB5Ql2g=",
-    "rev": "7d771ca337bd3bf563f6834569d2a06085ac21f1",
+    "hash": "sha256-gDc60IW7/DaEGgO72Mpmv+X/utZ3reyr9Xw5UQKaZCU=",
+    "rev": "97eafdb8852c52beeedcf49e1c8d16e4b559d331",
     "url": "https://github.com/status-im/nim-http-utils"
+  },
+  "logos_sdk_common": {
+    "hash": "sha256-mKU6g6exmTgK4hccdEA28E34yjRX2/nmDvod2zjWGQM=",
+    "rev": "406404b2442c601f495c6908839e8cdb61cf2ad0",
+    "url": "https://github.com/logos-co/logos-sdk-common"
   },
   "results": {
     "hash": "sha256-KbNqt0FMuzDF4X+XM6JEaZJBypLDnvVPpnBpE7Sq6sA=",
@@ -20,8 +25,8 @@
     "url": "https://github.com/arnetheduck/nim-results"
   },
   "stew": {
-    "hash": "sha256-ZHZTLxTkjAhcEWK68kuchZgAbo+yfqz4hZdD1uDTe4M=",
-    "rev": "c75502ceedb5ed2a37b7b5e4744fc71313682859",
+    "hash": "sha256-jb1Oba76XRFA6gayJo71RnxH5WGQZwewPuqowXlLXgg=",
+    "rev": "29c11c7264289cc4c423f0e0662effbc5fdc6f61",
     "url": "https://github.com/status-im/nim-stew"
   },
   "unittest2": {
