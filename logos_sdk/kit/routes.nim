@@ -505,9 +505,10 @@ proc openRoute*(
 
 proc renewRoute*(
     s: RouteSet, route: string, requestKey = ""
-): Result[LogosNSRuntimeControlRouteRecord, InvocationFailure] =
-  ## [SPEC RUNTIME §9.3] Renews a route; `requestKey` is fresh when empty. The
-  ## record's `invocation` is what a later `materialize` uses.
+): Result[LogosNSRuntimeControlRenewRouteResponse, InvocationFailure] =
+  ## [SPEC RUNTIME §9.3] Renews a route; `requestKey` is fresh when empty.
+  ## Returns the renewed route record and, for remote routes, its optional
+  ## `session: renewal_session_outcome`.
   ?s.admit()
   let req = LogosNSRuntimeControlRenewRouteRequest(
     request_key:
@@ -517,9 +518,9 @@ proc renewRoute*(
         requestKey,
     route: route,
   )
-  let resp = call(s.rc, "renew_route", req, LogosNSRuntimeControlRenewRouteResponse).valueOr:
-    return err(toFailure(error))
-  ok(resp.route)
+  call(s.rc, "renew_route", req, LogosNSRuntimeControlRenewRouteResponse).mapErr(
+    toFailure
+  )
 
 proc closeRoute*(
     s: RouteSet, route: string, reason = Opt.none(string)

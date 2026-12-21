@@ -3,8 +3,9 @@
 ## and the calls C headers. Also exposes `generatedCommon` / `generatedRcTypes` for cross-package
 ## drift checks against `logos-sdk-common`.
 
-import std/[os, sequtils]
+import std/[os, sequtils, strutils]
 import results
+import logos_sdk_common/pins
 import logos_sdk_common/iface/accept
 import logos_sdk_common/codegen/[cmirror, sdkroot]
 import logos_sdk/codegen/[kitgen, nimgen]
@@ -348,12 +349,46 @@ proc generatedCommonMirrors*(): Result[string, string] =
 let
   commonTypesPath* = commonSrcDir / "logos_sdk_common/codegen/common_types.nim"
   commonMirrorsPath* = "logos_sdk/codegen/common_mirrors.nim"
+  rcRootPath* = "logos_sdk/codegen/rc_root.nim"
   rcTypesPath* = commonSrcDir / "logos_sdk_common/contracts/rc_types.nim"
   rcPrimary* = commonSpecDir / "mirrors/RNT/9.3.runtime-control.cddl"
   rcSupporting* = [
     commonSpecDir / "mirrors/RNT/9.2.runtime-types.cddl",
     commonSpecDir / "mirrors/CFG/9.configuration-types.cddl",
   ]
+
+proc generatedRcRoot*(): Result[string, string] =
+  ## Recomputes `ExpectedRcSchemaRoot` from the mirrored Runtime Control contract
+  ## documents so `kitrt`/`confinedrt` can check `runtime_control->vtable->schema_root`
+  ## in `_MODULE_init` without importing `rc_types.nim` (layers lint `kit_forbidden`).
+  try:
+    let set = ?acceptContractSet(
+      readFile(rcPrimary),
+      [],
+      rcSupporting.mapIt(readFile(it)),
+      AcceptOptions(system: true),
+    )
+    let root = set.primary.root
+    var rows = ""
+    for i, b in root:
+      if i mod 16 == 0:
+        rows.add("  ")
+      rows.add("0x" & toHex(b, 2) & "'u8,")
+      if i mod 16 == 15:
+        rows.add("\n")
+      else:
+        rows.add(" ")
+    ok(
+      "## rc_root.nim: written by `nimble regen` from the mirrored Runtime Control\n" &
+        "## contract (INTERFACE §5.2). PROVISIONAL (spec " & SpecRevision[0 .. 7] &
+        "). Do not edit.\n\n" & "#!fmt: off\n" &
+        "const ExpectedRcSchemaRoot*: array[32, uint8] = [\n" & rows & "]\n" &
+        "  ## Recomputed from `mirrors/RNT/9.3.runtime-control.cddl` and its supporting\n" &
+        "  ## schemas; compared against `runtime_control->vtable->schema_root` in\n" &
+        "  ## `_MODULE_init()` (`INTERFACE §5.2`, `IFC-0986`).\n"
+    )
+  except IOError as e:
+    err(e.msg)
 
 proc generatedRcTypes*(): Result[string, string] =
   ## The Runtime Control contract's types (RUNTIME §9.2, §9.3; CONFIG §9), for

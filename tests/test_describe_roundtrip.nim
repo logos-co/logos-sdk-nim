@@ -271,3 +271,19 @@ suite "describe: the round trip through the Nim kit (Fable S1)":
       let (d, _) = f.described.get
       let (back, _, bytes) = d.readBack.get
       check describe(back).get == bytes
+
+  test "accepts_admission_reference round-trips through describe into kitModule":
+    let set = acceptContractSet(readFile(meterPrimary)).get
+    let d = described(set, acceptsAdmissionReference = true)
+    let (back, v, _) = d.readBack.get
+    check back.acceptsAdmissionReference
+    check v.field("binding").field("accepts_admission_reference").getBool ==
+      Opt.some(true)
+    let kit = kitModule(
+      back.binding.get, KitOptions(importPrefix: fixturePrefix), back.system
+    ).get
+    check "acceptsAdmissionReference* = true" in kit
+    let callSurface = acceptCallSurfaceDescriptor(
+      callSurfaceDescriptor(back.binding.get).get, "meter_module"
+    ).get
+    check callSurface.acceptsAdmissionReference

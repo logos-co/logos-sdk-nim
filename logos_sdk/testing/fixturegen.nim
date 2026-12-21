@@ -56,6 +56,8 @@ type NimFixture* = object
   asyncApi*: bool ## that also exports `_MODULE_async_api` (DECISIONS G338)
   encodedResponses*: seq[string]
     ## the methods whose handlers answer pre-encoded bytes (DECISIONS G494)
+  acceptsAdmissionReference*: bool
+    ## [SPEC INTERFACE §2.6] provider declares `accepts_admission_reference: true`
   documents*: string
     ## the types module's exported accessor for the documents it embeds
     ## (`documentsAccessor`; DECISIONS G459): a test reads the contract from the
@@ -69,6 +71,7 @@ proc kitOptionsOf(f: NimFixture): Result[KitOptions, string] =
       confined: f.confined,
       asyncApi: f.asyncApi,
       encodedResponses: f.encodedResponses,
+      acceptsAdmissionReference: f.acceptsAdmissionReference,
     )
     if f.configuration.len > 0:
       let cfgSet = ?configurationSet(readFile(f.configuration))
@@ -99,14 +102,16 @@ proc fixtureBinding*(f: NimFixture): Result[(ModuleBinding, KitOptions), string]
   ## explicit one (DECISIONS G339).
   if f.binding.len == 0 and f.extends.len == 0:
     let (set, opts) = ?fixtureSet(f)
-    return ok((?set.binding, opts))
+    var b = ?set.binding
+    b.acceptsAdmissionReference = f.acceptsAdmissionReference
+    return ok((b, opts))
   let name =
     if f.binding.len > 0:
       f.binding
     else:
       (?(?fixtureSet(f))[0].binding).module
   try:
-    let b = ?acceptBinding(
+    var b = ?acceptBinding(
       name,
       if f.primary.len > 0:
         Opt.some(readFile(f.primary))
@@ -117,6 +122,7 @@ proc fixtureBinding*(f: NimFixture): Result[(ModuleBinding, KitOptions), string]
       AcceptOptions(system: f.system),
       f.extends.mapIt(readFile(it)),
     )
+    b.acceptsAdmissionReference = f.acceptsAdmissionReference
     let opts = ?kitOptionsOf(f)
     ok((b, opts))
   except IOError as e:

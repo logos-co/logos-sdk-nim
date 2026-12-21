@@ -7,6 +7,8 @@ import unittest2
 import logos_sdk_common/[cbor, hash, pins]
 import logos_sdk_common/iface/surface
 import logos_sdk_common/base/perthread
+import logos_sdk/codegen/rc_root
+import logos_sdk_common/contracts/rc_types
 import logos_sdk/codegen/nimgen
 from logos_sdk_common/iface/outcome as oc import nil
 import logos_sdk_common/testing/specdata, ./support/genfixtures
@@ -25,6 +27,8 @@ suite "ifc.nim-types: generated modules (D29)":
   test "the committed lcn-gen output is current (run `nimble regen` if not)":
     check generatedCommon().get == readFile(commonTypesPath)
     check generatedCommonMirrors().get == readFile(commonMirrorsPath)
+    check generatedRcRoot().get == readFile(rcRootPath)
+    check ExpectedRcSchemaRoot == rcSchema().root
     check generatedRcTypes().get == readFile(rcTypesPath)
     for f in nimFixtures:
       checkpoint f.module
@@ -48,6 +52,7 @@ suite "ifc.nim-types: generated modules (D29)":
     let stamp = "PROVISIONAL (spec " & SpecRevision[0 .. 7] & ")"
     check stamp in readFile(commonTypesPath)
     check stamp in readFile(commonMirrorsPath)
+    check stamp in readFile(rcRootPath)
     check stamp in readFile(rcTypesPath)
     for f in nimFixtures:
       check stamp in readFile(f.fixturePath)
@@ -234,6 +239,15 @@ suite "ifc.nim-types: the common schema (INTERFACE §5.1)":
     check r.interface_schemas[0].namespace == "metrics_provider"
     check r.supporting_schemas[0].commitment.schema_root == @(s.supporting[0].root)
     check encode(r).get == resp
+    # logos.value_commitment (513c8faa Common Schema addition)
+    let vc = ValueCommitment(schema_subtree_root: @root, value_root: @root)
+    let vcBytes = encode(vc).get
+    let vcBack = ValueCommitment.decode(vcBytes).get
+    check vcBack.schema_subtree_root == @root
+    check vcBack.value_root == @root
+    check encode(
+      ValueCommitment(schema_subtree_root: @root[0 .. 30], value_root: @root)
+    ).isErr
 
 # Concurrency ----------------------------------------------------------------------
 
@@ -577,4 +591,64 @@ suite "ifc.nim-types: lcn-gen kit with a configuration (DECISIONS I87) [IMPL]":
         run(kit & @["--confined", "--async-api", "--encoded-response:seal"])
       check markedCode == 1
       check "seal's response is marked sensitive" in marked
+      check not dirExists(dir)
+
+  test "[IMPL] --accepts-admission-reference writes acceptsAdmissionReference = true on provider kits and refuses non-providers":
+    when deviceTarget:
+      skipWithout "`nim`, which builds lcn-gen"
+    else:
+      let exe = "build/tools/lcn_gen_cli"
+      if not fileExists(exe):
+        let (built, code) = execCmdEx(
+          quoteShellCommand(
+            [
+              getCurrentCompilerExe(),
+              "c",
+              "--hints:off",
+              "--nimcache:build/nimcache/lcn_gen_cli",
+              "-o:" & exe,
+              "lcn_gen.nim",
+            ]
+          )
+        )
+        checkpoint built
+        require code == 0
+      let dir = "build/lcn_gen_cli_admission"
+      removeDir(dir)
+      proc run(args: openArray[string]): (string, int) =
+        let (output, code) =
+          execCmdEx(quoteShellCommand(@[exe] & @args), options = {poStdErrToStdOut})
+        checkpoint output
+        (output, code)
+
+      let (okOut, okCode) = run(
+        [
+          "kit",
+          "--out:" & dir,
+          "--import-prefix:" & fixturePrefix,
+          "--accepts-admission-reference",
+          meterPrimary,
+        ]
+      )
+      checkpoint okOut
+      check okCode == 0
+      check "acceptsAdmissionReference* = true" in readFile(
+        dir / "meter_module_kit.nim"
+      )
+      removeDir(dir)
+      let (badIdle, badIdleCode) = run(
+        [
+          "kit",
+          "--out:" & dir,
+          "--import-prefix:" & fixturePrefix,
+          "--accepts-admission-reference",
+          "--module:idle_module",
+        ]
+      )
+      check badIdleCode == 1
+      check "provider module binding" in badIdle
+      let (badCmd, badCmdCode) =
+        run(["nim", "--out:" & dir, "--accepts-admission-reference", meterPrimary])
+      check badCmdCode == 1
+      check "--accepts-admission-reference applies to kit and describe only" in badCmd
       check not dirExists(dir)

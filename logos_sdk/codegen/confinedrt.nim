@@ -117,7 +117,7 @@ import logos_sdk_common/cbor
 import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/iface/[outcome, payload]
 import logos_sdk_common/base/[perthread, testhooks, wipe]
-import ./[handover, kitrt]
+import ./[handover, kitrt, rc_root]
 import ../kit/remotereg
 
 when defined(posix):
@@ -1847,15 +1847,18 @@ proc confinedInit*(
     maxEvents = DefaultMaxEvents,
     maxBytes = DefaultMaxBytes,
     name: cstring = nil,
+    acceptsAdmissionReference = false,
+    expectedRcSchemaRoot = Opt.some(ExpectedRcSchemaRoot),
 ): LogosResult =
-  ## [SPEC INTERFACE §2.6; DECISIONS G335] `_MODULE_init` of a confined kit:
-  ## the input is checked here; the context's threads start and the author's
-  ## `initModule` runs on the module thread. On failure both threads are
-  ## joined before this returns.
+  ## [SPEC INTERFACE §2.6, §5.2; DECISIONS G335] `_MODULE_init` of a confined kit:
+  ## the input (including `runtime_control->vtable->schema_root`) is checked here
+  ## before any RC call; the context's threads start and the author's `initModule`
+  ## runs on the module thread. On failure both threads are joined before this
+  ## returns.
   if outContext == nil:
     return failureResult(moduleError("null out_context"))
   outContext[] = nil
-  checkInitInput(input, declaresEvents).isOkOr:
+  checkInitInput(input, declaresEvents, expectedRcSchemaRoot).isOkOr:
     return failureResult(failure(error.code, error.reason))
   let ctx = cast[ptr ConfinedObj](cCalloc(1, csize_t(sizeof(ConfinedObj))))
   if ctx == nil:
@@ -1893,6 +1896,7 @@ proc confinedInit*(
   ctx.services = moduleServices(input)
     .withConfined(ctx, ctx.gate, queuePublish, postTask)
     .withRemotes(remotes)
+    .withAdmission(acceptsAdmissionReference)
   try:
     when defined(lcnTestHooks):
       if failingAt(2):
@@ -2102,7 +2106,8 @@ proc active(inv: Invocation): Result[ptr LogosInvocationContext, InvocationFailu
 
 proc caller*(inv: Invocation): Result[Caller, InvocationFailure] =
   ## [SPEC INTERFACE §2.9.3] The authenticated origin of `inv`, copied.
-  callerAt(?inv.active())
+  let c = ?inv.active()
+  callerAt(c, inv.job.ctx.services.acceptsAdmission)
 
 proc isCancelled*(inv: Invocation): bool =
   ## [SPEC INTERFACE §2.9.3] Whether `inv` was cancelled; false once it ended.

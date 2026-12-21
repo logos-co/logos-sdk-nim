@@ -56,7 +56,7 @@ import logos_sdk_common/pins
 import logos_sdk_common/iface/[accept, outcome, payload]
 import logos_sdk_common/abi/[types, checks]
 import logos_sdk_common/base/[entry, libvisibility, perthread, utf8clip, wipe]
-import ./handover
+import ./[handover, rc_root]
 import ../kit/remotereg
 import logos_sdk_common/codegen/nimrt
 
@@ -84,6 +84,8 @@ type
     remotes: pointer
       ## the instance's `connect_remote` bindings (`kit/remotereg`), ended with
       ## the instance (IFC-0503, IFC-0504); nil outside a kit's init
+    acceptsAdmission: bool
+      ## [SPEC INTERFACE §2.6] whether the provider declared `accepts_admission_reference: true`
 
   ModuleInit* = object
     ## What `initModule` receives. The state directory and configuration are
@@ -106,13 +108,17 @@ type
   CallerKind* = enum
     ckModule ## `LOGOS_CALLER_MODULE`
     ckSystemService ## `LOGOS_CALLER_SYSTEM_SERVICE`
+    ckAdmission ## `LOGOS_CALLER_ADMISSION`
 
   Caller* = object
     ## [SPEC INTERFACE §2.9.3] Authenticated origin of the active provider entry:
     ## a copy, not a permission.
     kind*: CallerKind
     runtimeInstance*: string
-    moduleInstance*: Opt[string] ## none for a system-service caller
+      ## module caller's `runtime_instance_id`, system-service caller's Runtime ID,
+      ## or admission caller's `target_runtime`
+    moduleInstance*: Opt[string] ## present for `ckModule` only
+    admissionId*: Opt[array[32, uint8]] ## present for `ckAdmission` only
 
   ConfinedPublishFn* = proc(
     confined: pointer, eventId: string, data: openArray[byte]
@@ -292,6 +298,17 @@ proc remoteRegistry*(s: ModuleServices): pointer =
   ## The registry `kit/remote` acquires bindings into, or nil.
   s.remotes
 
+proc withAdmission*(s: ModuleServices, accepts: bool): ModuleServices =
+  ## [SPEC INTERFACE §2.6] Records whether the provider declared
+  ## `accepts_admission_reference: true`.
+  result = s
+  result.acceptsAdmission = accepts
+
+proc acceptsAdmission*(s: ModuleServices): bool =
+  ## [SPEC INTERFACE §2.6] Whether this provider declared
+  ## `accepts_admission_reference: true`.
+  s.acceptsAdmission
+
 proc withConfined*(
     s: ModuleServices,
     confined, gate: pointer,
@@ -377,19 +394,25 @@ proc kitInit*(
     outContext: ptr ptr LogosModuleContext,
     declaresEvents: bool,
     create: CreateFn,
+    acceptsAdmissionReference = false,
+    expectedRcSchemaRoot = Opt.some(ExpectedRcSchemaRoot),
 ): LogosResult =
-  ## [SPEC INTERFACE §2.6] `_MODULE_init`: check the input, copy the borrowed
+  ## [SPEC INTERFACE §2.6, §5.2] `_MODULE_init`: check the input (including
+  ## `runtime_control->vtable->schema_root` before any RC call), copy the borrowed
   ## state directory and configuration, create the author's instance and return
   ## a distinct non-null context; on failure a nonzero code and a null context.
   if outContext == nil:
     return failureResult(moduleError("null out_context"))
   outContext[] = nil
-  checkInitInput(input, declaresEvents).isOkOr:
+  checkInitInput(input, declaresEvents, expectedRcSchemaRoot).isOkOr:
     return failureResult(failure(error.code, error.reason))
   let remotes = newRegistry()
   if remotes == nil:
     return failureResult(moduleError("out of memory for the module context"))
-  let init = moduleInit(input, moduleServices(input).withRemotes(remotes))
+  let init = moduleInit(
+    input,
+    moduleServices(input).withRemotes(remotes).withAdmission(acceptsAdmissionReference),
+  )
   # The C allocator, not Nim's: `_MODULE_destroy` may free the context on
   # another thread after this one has exited.
   let c = cast[ptr KitContext](cMalloc(csize_t(sizeof(KitContext))))
@@ -758,25 +781,45 @@ func text(v: LogosUtf8View): string =
   for i in 0 ..< int(v.len):
     result[i] = char(v.data[i])
 
-proc callerAt*(c: ptr LogosInvocationContext): Result[Caller, InvocationFailure] =
-  ## [SPEC INTERFACE §2.9.3] The authenticated origin of the invocation of the
-  ## checked context `c`, copied.
+proc callerAt*(
+    c: ptr LogosInvocationContext, acceptsAdmission = false
+): Result[Caller, InvocationFailure] =
+  ## [SPEC INTERFACE §2.6, §2.9.3] The authenticated origin of the invocation of the
+  ## checked context `c`, copied. Rejects `LOGOS_CALLER_ADMISSION` unless the
+  ## provider declared `accepts_admission_reference: true`.
   var view: LogosCallerView
   ?readStatus(c.vtable.caller(c, addr view)).mapErr(toFailure)
   checkCallerView(view).isOkOr:
     return err(moduleError(error.reason))
-  if view.kind == CallerModule:
+  case view.kind
+  of CallerModule:
     ok(
       Caller(
         kind: ckModule,
-        runtimeInstance: text(view.runtimeInstanceId),
-        moduleInstance: Opt.some(text(view.moduleInstanceId)),
+        runtimeInstance: text(view.value.module.runtimeInstanceId),
+        moduleInstance: Opt.some(text(view.value.module.moduleInstanceId)),
+      )
+    )
+  of CallerSystemService:
+    ok(Caller(kind: ckSystemService, runtimeInstance: text(view.value.systemService)))
+  of CallerAdmission:
+    if not acceptsAdmission:
+      return err(
+        moduleError(
+          "caller view: provider does not declare accepts_admission_reference"
+        )
+      )
+    ok(
+      Caller(
+        kind: ckAdmission,
+        runtimeInstance: text(view.value.admission.targetRuntime),
+        admissionId: Opt.some(view.value.admission.admissionId),
       )
     )
   else:
-    ok(Caller(kind: ckSystemService, runtimeInstance: text(view.runtimeInstanceId)))
+    err(moduleError("caller view: unknown kind " & $view.kind))
 
 proc caller*(s: ModuleServices): Result[Caller, InvocationFailure] =
   ## [SPEC INTERFACE §2.9.3] The authenticated origin of the active provider
   ## entry, copied.
-  callerAt(?s.activeInvocation())
+  callerAt(?s.activeInvocation(), s.acceptsAdmission)

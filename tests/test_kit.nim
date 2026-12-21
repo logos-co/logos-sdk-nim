@@ -441,6 +441,20 @@ suite "ifc.kit: lifecycle (INTERFACE §2.6) [IMPL]":
     r = meterInit(addr i, addr ctx)
     check ctx == nil and checkOutcome(r, contextShape(ctx)).error.code == ecInvalidParams
 
+  test "[IFC-0986] _MODULE_init rejects a mismatched Runtime Control schema_root with VERSION_MISMATCH and null context before any RC call":
+    var badRcVtable = rcVtable
+    badRcVtable.schemaRoot[0] = badRcVtable.schemaRoot[0] xor 1'u8
+    var badRc =
+      LogosRuntimeControlBinding(vtable: addr badRcVtable, state: addr rcState)
+    for initFn in [meterInit, idleInit]:
+      var i = input()
+      i.runtimeControl = addr badRc
+      var ctx = cast[ptr LogosModuleContext](addr rcState)
+      let r = initFn(addr i, addr ctx)
+      check ctx == nil
+      let st = checkOutcome(r, contextShape(ctx))
+      check st.isErr and st.error.code == ecVersionMismatch
+
 suite "ifc.kit: configuration (CONFIG §2, §6, §8; DECISIONS I87) [IMPL]":
   test "[CFG-0017] [CFG-0068] [CFG-0069] [CFG-0070] the kit embeds the commitment recomputed from its document; init gives the author the typed value and its revision":
     let (schemaRoot, subtreeRoot) = rootsOf(tunerDocument, TunerRoot)
@@ -732,12 +746,68 @@ proc countedPublish(
   scopedPublishOp(invocation, eventName, cborData, cborDataLen)
 
 var countedVtable = LogosInvocationContextVtable(
-  abiVersion: 1,
+  abiVersion: InvocationContextAbiVersion,
   structSize: csize_t(sizeof(LogosInvocationContextVtable)),
   caller: countedCaller,
   isCancelled: countedCancelled,
   publish: countedPublish,
 )
+
+const
+  sysRuntimeId = "runtime-sys"
+  admTargetRuntime = "runtime-target"
+  admIdBytes = block:
+    var a: array[32, uint8]
+    for k in 0 ..< 32:
+      a[k] = uint8(0xA0 + k)
+    a
+
+proc sysCallerOp(
+    invocation: ptr LogosInvocationContext, outCaller: ptr LogosCallerView
+): LogosResult {.cdecl, gcsafe, raises: [].} =
+  outCaller[] = LogosCallerView(
+    kind: CallerSystemService,
+    value: LogosCallerValue(
+      systemService: LogosUtf8View(
+        data: cast[ptr UncheckedArray[uint8]](cstring(sysRuntimeId)),
+        len: csize_t(sysRuntimeId.len),
+      )
+    ),
+  )
+  LogosResult()
+
+proc admissionCallerOp(
+    invocation: ptr LogosInvocationContext, outCaller: ptr LogosCallerView
+): LogosResult {.cdecl, gcsafe, raises: [].} =
+  outCaller[] = LogosCallerView(
+    kind: CallerAdmission,
+    value: LogosCallerValue(
+      admission: LogosCallerAdmission(
+        targetRuntime: LogosUtf8View(
+          data: cast[ptr UncheckedArray[uint8]](cstring(admTargetRuntime)),
+          len: csize_t(admTargetRuntime.len),
+        ),
+        admissionId: admIdBytes,
+      )
+    ),
+  )
+  LogosResult()
+
+var
+  sysCallerVtable = LogosInvocationContextVtable(
+    abiVersion: InvocationContextAbiVersion,
+    structSize: csize_t(sizeof(LogosInvocationContextVtable)),
+    caller: sysCallerOp,
+    isCancelled: cancelledOp,
+    publish: scopedPublishOp,
+  )
+  admissionCallerVtable = LogosInvocationContextVtable(
+    abiVersion: InvocationContextAbiVersion,
+    structSize: csize_t(sizeof(LogosInvocationContextVtable)),
+    caller: admissionCallerOp,
+    isCancelled: cancelledOp,
+    publish: scopedPublishOp,
+  )
 
 suite "ifc.kit: events and the invocation context (INTERFACE §2.5, §2.9.3, App A.4) [IMPL]":
   test "[IFC-0220] [IFC-0522] a typed publish helper encodes the event; a null callback is never called":
@@ -799,7 +869,72 @@ suite "ifc.kit: events and the invocation context (INTERFACE §2.5, §2.9.3, App
     withLock publishedLock:
       check published == @[("meter.changed_event", diag("{\"value\": 170}"), "scoped")]
       published.setLen(0)
+    # System-service caller from union `logos_caller_view_t`.
+    var sysInv =
+      LogosInvocationContext(vtable: addr sysCallerVtable, state: addr contextState)
+    activeContext = addr sysInv
+    let cs = meterCall(ctx, "read", read(18))
+    activeContext = nil
+    check cs.status.isOk
+    check cs.decoded.label == "system"
+    check cs.decoded.reading.label == Opt.some(sysRuntimeId)
+    # Admission caller rejected on non-opting provider (`acceptsAdmissionReference == false`).
+    check not meter_module_kit.acceptsAdmissionReference
+    var admInv = LogosInvocationContext(
+      vtable: addr admissionCallerVtable, state: addr contextState
+    )
+    activeContext = addr admInv
+    let ca = meterCall(ctx, "read", read(18))
+    activeContext = nil
+    check ca.code == ecModule
     meterDestroy(ctx)
+
+  test "[IMPL] LOGOS_CALLER_ADMISSION succeeds when the provider opts into accepts_admission_reference: true":
+    var admInv = LogosInvocationContext(
+      vtable: addr admissionCallerVtable, state: addr contextState
+    )
+    check callerAt(addr admInv, acceptsAdmission = false).error.code == ecModule
+    let okCaller = callerAt(addr admInv, acceptsAdmission = true)
+    check okCaller.isOk
+    check okCaller.get.kind == ckAdmission
+    check okCaller.get.runtimeInstance == admTargetRuntime
+    check okCaller.get.moduleInstance.isNone
+    check okCaller.get.admissionId == Opt.some(admIdBytes)
+    # Through kitInit(..., acceptsAdmissionReference = true):
+    proc createOptIn(
+        init: ModuleInit
+    ): Result[pointer, InvocationFailure] {.nimcall, gcsafe.} =
+      ok(cast[pointer](1))
+
+    proc disposeOptIn(p: pointer) {.nimcall, gcsafe.} =
+      discard
+
+    var inp = input()
+    var ctx: ptr LogosModuleContext
+    let ir =
+      kitInit(addr inp, addr ctx, false, createOptIn, acceptsAdmissionReference = true)
+    require int(ir.code) == 0 and ctx != nil
+    let svc = servicesOf(ctx)
+    check svc.acceptsAdmission
+    activeContext = addr admInv
+    let sc = svc.caller()
+    activeContext = nil
+    check sc.isOk and sc.get.kind == ckAdmission
+    check sc.get.runtimeInstance == admTargetRuntime
+    check sc.get.admissionId == Opt.some(admIdBytes)
+    kitDestroy(ctx, disposeOptIn)
+    # kitModule embeds `accepts_admission_reference: true` in callSurfaceBytes and refuses non-providers.
+    let meterSet = acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet
+    let optInKit = kitModule(
+      meterSet, KitOptions(importPrefix: SdkImportRoot, acceptsAdmissionReference: true)
+    ).tryGet
+    check "acceptsAdmissionReference* = true" in optInKit
+    let idleBinding = acceptBinding("idle_module", Opt.none(string), [], []).tryGet
+    let badIdle = kitModule(
+      idleBinding,
+      KitOptions(importPrefix: SdkImportRoot, acceptsAdmissionReference: true),
+    )
+    check badIdle.isErr and "provider module binding" in badIdle.error
 
   test "[IFC-0776] the kit keeps no context `current` returned once its provider entry ends":
     withLock publishedLock:

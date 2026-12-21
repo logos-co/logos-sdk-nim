@@ -8,6 +8,8 @@ import ../tests/support/genfixtures
 proc main() =
   writeFile(commonMirrorsPath, generatedCommonMirrors().get)
   echo commonMirrorsPath
+  writeFile(rcRootPath, generatedRcRoot().get)
+  echo rcRootPath
   for f in nimFixtures:
     writeFile(f.fixturePath, f.generated.get)
     echo f.fixturePath

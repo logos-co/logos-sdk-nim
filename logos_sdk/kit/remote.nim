@@ -57,6 +57,8 @@
 
 import std/locks
 import results
+import logos_sdk_common/cbor
+import logos_sdk_common/cbor/utf8
 import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/base/entry
 import logos_sdk_common/iface/outcome
@@ -70,6 +72,15 @@ type
     ## A binding `connectRemote` acquired. Copies share it: a release through
     ## one is seen by all.
     gate: ptr Gate
+
+  RemoteBindingInput* = object
+    ## [SPEC CAPABILITY AUTHORITY §3.7; INTERFACE §5.2]
+    ## `logos.capability_authority.remote_binding_input`: deterministic-CBOR input
+    ## passed to `connect_remote` (`admission` absent for Mutual Runtime Enrollment,
+    ## present for Open Admission).
+    runtimeInstanceId*: LogosNSRuntimeRuntimeInstanceId
+    address*: LogosNSRuntimeRemoteListenerAddress
+    admission*: Opt[LogosNSRuntimeExportReference]
 
   RemoteCall* = object ## A call prepared on a remote binding.
     node: ptr PreparedNode
@@ -133,14 +144,32 @@ proc remoteEnded(
 
 # Acquisition ---------------------------------------------------------------------------------
 
-proc connectRemote*(
-    s: ModuleServices, endpoint: openArray[byte], expectedRoot: ContractRoot
+proc encodeRemoteBindingInput*(input: RemoteBindingInput): Result[seq[byte], string] =
+  ## [SPEC CAPABILITY AUTHORITY §3.7; INTERFACE §5.2] Encodes a
+  ## `logos.capability_authority.remote_binding_input` as Logos deterministic CBOR.
+  if input.runtimeInstanceId.len < 1 or input.runtimeInstanceId.len > 128 or
+      '\0' in input.runtimeInstanceId or not isValidUtf8(input.runtimeInstanceId):
+    return err("runtime_instance_id must be 1..128 bytes of UTF-8 without NUL")
+  let addrBytes = ?encode(input.address)
+  let addrVal = decodeCbor(addrBytes).valueOr:
+    return err("address encoding failed: " & $error)
+  var entries = @[
+    (cbor("runtime_instance_id"), cbor(input.runtimeInstanceId)),
+    (cbor("address"), addrVal),
+  ]
+  if input.admission.isSome:
+    let admBytes = ?encode(input.admission.get)
+    let admVal = decodeCbor(admBytes).valueOr:
+      return err("admission encoding failed: " & $error)
+    entries.add((cbor("admission"), admVal))
+  ok(encodeCbor(cborMap(entries)))
+
+proc connectRemoteImpl(
+    s: ModuleServices,
+    endpoint: openArray[byte],
+    expectedRoot: ContractRoot,
+    openAdmission: Opt[bool],
 ): Result[RemoteBinding, RcFailure] =
-  ## [SPEC INTERFACE §5.2 l.3871-3887] A binding to the Runtime that
-  ## `endpoint` names: one deterministic-CBOR
-  ## `logos.runtime_control.runtime_endpoint`. `expectedRoot` is the Runtime
-  ## Control schema root its Hello must carry. The Runtime's refusal keeps its
-  ## code (l.3878).
   let reg = s.remoteRegistry
   if reg == nil:
     return err(rcFailure(ecModule, "these services were not made by the kit's init"))
@@ -149,9 +178,10 @@ proc connectRemote*(
   let g = newGate()
   if g == nil:
     return err(rcFailure(ecModule, "out of memory for a remote binding"))
-  # [SPEC l.3885; IFC-0501]
+  # [SPEC INTERFACE §5.2; IFC-0501, IFC-0998]
   g.binding.vtable = nil
   g.binding.state = nil
+  var validUntil = 0'u64
   var root = expectedRoot
   let p =
     if endpoint.len == 0:
@@ -159,39 +189,62 @@ proc connectRemote*(
     else:
       cast[ptr UncheckedArray[uint8]](unsafeAddr endpoint[0])
   let r = local.vtable.connectRemote(
-    local, p, csize_t(endpoint.len), addr root, addr g.binding
+    local, p, csize_t(endpoint.len), addr root, addr g.binding, addr validUntil
   )
-  let st = readStatus(r)
+  let shape =
+    if openAdmission.isSome:
+      connectRemoteShape(
+        g.binding.vtable, g.binding.state, validUntil, openAdmission.get
+      )
+    else:
+      OutputShape(
+        success: g.binding.vtable != nil and g.binding.state != nil,
+        failure:
+          g.binding.vtable == nil and g.binding.state == nil and validUntil == 0'u64,
+      )
+  let st = checkOutcome(r, shape)
   if st.isErr:
-    # [l.3887] A failure leaves no binding. One that left a field set holds
-    # nothing the kit may use or release.
+    # A failure or invalid output combination leaves no usable binding.
     freeGate(g)
     return err(failureOf(st.error))
-  if g.binding.vtable == nil or g.binding.state == nil:
-    # [l.3886] Success requires both fields: anything else is a fault.
-    freeGate(g)
-    return err(rcFailure(ecModule, "connect_remote succeeded with a null field"))
-  let shaped = checkRuntimeControl(addr g.binding)
+  let shaped = checkRuntimeControl(addr g.binding, Opt.some(expectedRoot))
   if shaped.isErr:
-    # A success-shaped binding that fails the check is still one to release.
-    if g.binding.vtable.release != nil:
-      g.binding.vtable.release(addr g.binding)
+    # [SPEC INTERFACE §5.2] A rejected binding is never used, not even to release it.
     freeGate(g)
     return err(
-      rcFailure(ecModule, "the remote binding fails the check: " & shaped.error.reason)
+      rcFailure(
+        shaped.error.code, "the remote binding fails the check: " & shaped.error.reason
+      )
     )
+  g.admissionValidUntil = validUntil
   register(reg, g)
   ok(RemoteBinding(gate: g))
 
 proc connectRemote*(
-    s: ModuleServices,
-    endpoint: LogosNSRuntimeControlRuntimeEndpoint,
-    expectedRoot: ContractRoot,
+    s: ModuleServices, endpoint: openArray[byte], expectedRoot: ContractRoot
 ): Result[RemoteBinding, RcFailure] =
-  ## The endpoint as a typed value, encoded deterministically.
-  let bytes = encode(endpoint).valueOr:
-    return err(rcFailure(ecInvalidParams, "the endpoint has no encoding: " & error))
-  connectRemote(s, bytes, expectedRoot)
+  ## [SPEC INTERFACE §5.2] A binding to the Runtime that `endpoint` names: one
+  ## deterministic-CBOR `logos.capability_authority.remote_binding_input`.
+  ## `expectedRoot` is the Runtime Control schema root its Hello and returned
+  ## vtable must carry. The Runtime's refusal keeps its code.
+  connectRemoteImpl(s, endpoint, expectedRoot, Opt.none(bool))
+
+proc connectRemote*(
+    s: ModuleServices, input: RemoteBindingInput, expectedRoot: ContractRoot
+): Result[RemoteBinding, RcFailure] =
+  ## [SPEC INTERFACE §5.2] Connects using a typed `RemoteBindingInput`, checking
+  ## `out_admission_valid_until` (> 0 for Open Admission, 0 for Mutual Enrollment).
+  let bytes = encodeRemoteBindingInput(input).valueOr:
+    return
+      err(rcFailure(ecInvalidParams, "the binding input has no encoding: " & error))
+  connectRemoteImpl(s, bytes, expectedRoot, Opt.some(input.admission.isSome))
+
+proc admissionValidUntil*(rb: RemoteBinding): uint64 =
+  ## [SPEC INTERFACE §5.2] The verified Open Admission deadline (Unix ms) returned
+  ## by `connect_remote`, or `0` for Mutual Runtime Enrollment or an empty binding.
+  if rb.gate == nil:
+    return 0'u64
+  rb.gate.admissionValidUntil
 
 # Operations ----------------------------------------------------------------------------------
 

@@ -110,6 +110,8 @@ type
       ## [IMPL-DECISION G494] bare method names whose handlers answer
       ## `PreEncoded` bytes, which the route passes through unencoded (a
       ## confined provider's kit with `asyncApi`; never a marked response)
+    acceptsAdmissionReference*: bool
+      ## [SPEC INTERFACE §2.6] provider declares `accepts_admission_reference: true`
 
 proc configurationSet*(document: string): Result[ContractSet, string] =
   ## [SPEC CONFIG §2 l.63-67] A configuration document accepted as the Runtime
@@ -191,6 +193,11 @@ proc kitParts(
   # reloads the binding itself, under its module name.
   let primary = b.primary.isSome
   let provider = b.isProvider
+  let acceptsAdmission = b.acceptsAdmissionReference or opts.acceptsAdmissionReference
+  if acceptsAdmission and not provider:
+    return err("accepts_admission_reference requires a provider module binding")
+  var binding = b
+  binding.acceptsAdmissionReference = acceptsAdmission
   let moduleC = projectModule(b.module)
   let tmpl = templateName(b.module)
   let prefix = block:
@@ -347,7 +354,7 @@ proc kitParts(
   )
   let descriptor =
     if provider:
-      ?callSurfaceDescriptor(b)
+      ?callSurfaceDescriptor(binding)
     else:
       @[]
   o.add(
@@ -360,7 +367,8 @@ proc kitParts(
       b.interfaces.mapIt(escape(it.source)).join(", ") &
       "]\n  supportingDocuments: array[" & $b.supporting.len & ", string] = [" &
       b.supporting.mapIt(escape(it.source)).join(", ") & "]\n  declaresEvents = " &
-      $(surface.events.len > 0) & "\n"
+      $(surface.events.len > 0) & "\n  acceptsAdmissionReference* = " & $acceptsAdmission &
+      "\n"
   )
   let documentsArgs =
     if primary:
@@ -596,9 +604,9 @@ proc kitParts(
         "KitInit(input: ptr LogosModuleInitInput, outContext: ptr ptr LogosModuleContext): LogosResult {.exportc: \"" &
         sym("init") & "\", dynlib, cdecl, gcsafe, raises: [].} =\n" &
         "    kitEnter()\n    confinedInit(input, outContext, declaresEvents, " & prefix &
-        "KitCreate, name = system.cstring(moduleName))\n\n" & "  proc " & prefix &
-        "KitDestroy(module: ptr LogosModuleContext) {.exportc: \"" & sym("destroy") &
-        "\", dynlib, cdecl, gcsafe, raises: [].} =\n" &
+        "KitCreate, name = system.cstring(moduleName), acceptsAdmissionReference = acceptsAdmissionReference)\n\n" &
+        "  proc " & prefix & "KitDestroy(module: ptr LogosModuleContext) {.exportc: \"" &
+        sym("destroy") & "\", dynlib, cdecl, gcsafe, raises: [].} =\n" &
         "    kitEnter()\n    confinedDestroy(module, " & prefix & "KitDispose, " & prefix &
         "KitRelease)\n"
     )
@@ -683,9 +691,9 @@ proc kitParts(
         "KitInit(input: ptr LogosModuleInitInput, outContext: ptr ptr LogosModuleContext): LogosResult {.exportc: \"" &
         sym("init") & "\", dynlib, cdecl, gcsafe, raises: [].} =\n" &
         "    kitEnter()\n    kitInit(input, outContext, declaresEvents, " & prefix &
-        "KitCreate)\n\n" & "  proc " & prefix &
-        "KitDestroy(module: ptr LogosModuleContext) {.exportc: \"" & sym("destroy") &
-        "\", dynlib, cdecl, gcsafe, raises: [].} =\n" &
+        "KitCreate, acceptsAdmissionReference = acceptsAdmissionReference)\n\n" &
+        "  proc " & prefix & "KitDestroy(module: ptr LogosModuleContext) {.exportc: \"" &
+        sym("destroy") & "\", dynlib, cdecl, gcsafe, raises: [].} =\n" &
         "    kitEnter()\n    kitDestroy(module, " & prefix & "KitDispose)\n"
     )
     if live:

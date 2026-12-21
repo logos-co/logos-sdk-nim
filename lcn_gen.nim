@@ -1,5 +1,5 @@
 ## lcn-gen: the Logos Nim SDK code generator and canonical ABI CLI (INTERFACE §2,
-## §2.1-§2.3, §2.5, §3.2; C mapping revision 4; RUNTIME §13; DECISIONS G321,
+## §2.1-§2.3, §2.5, §3.2; C mapping revision 7; RUNTIME §13; DECISIONS G321,
 ## G341, G433, G464-G467, G600, G601).
 ##
 ## Keeps all Nim subcommands (`nim-common`, `nim`, `kit`, `calls`) and delegates
@@ -47,6 +47,7 @@ Usage:
               [--interface:FILE]... [--supporting:FILE]...
   lcn-gen kit [--out:DIR] [--import-prefix:P] [--common-import-prefix:P] [--system]
               [--confined [--async-api [--encoded-response:METHOD]...]]
+              [--accepts-admission-reference]
               [--module:NAME] [PRIMARY.cddl] [--interface:FILE]...
               [--supporting:FILE]... [--extends:FILE]...
               [--configuration:FILE --configuration-root:NAME
@@ -58,7 +59,7 @@ Usage:
   lcn-gen describe [--out:DIR] [--system] [--module:NAME] [PRIMARY.cddl]
                    [--interface:FILE]... [--supporting:FILE]... [--extends:FILE]...
                    [--configuration:FILE --configuration-root:NAME
-                    [--live-reconfiguration]]
+                    [--live-reconfiguration]] [--accepts-admission-reference]
   lcn-gen describe --common [--out:DIR]
   lcn-gen describe --check:FILE
   lcn-gen exports [--out:DIR] [--system] [--module:NAME] [PRIMARY.cddl]
@@ -149,6 +150,9 @@ lint-callbacks
                    kit, with --async-api: METHOD's handler answers PreEncoded
                    response bytes, passed through unencoded; the boundary
                    checks them (DECISIONS G494). Not for a marked response
+--accepts-admission-reference
+                   kit/describe: provider declares accepts_admission_reference: true
+                   in its call-surface descriptor (INTERFACE §2.6)
 """
 
 proc fail(msg: string): int =
@@ -268,6 +272,7 @@ proc main(): int =
     live = false
     confined = false
     asyncApi = false
+    acceptsAdmissionReference = false
     encodedResponses: seq[string]
     lintSelfTest = false
     commonDesc = false
@@ -319,6 +324,8 @@ proc main(): int =
         lintSelfTest = true
       of "async-api":
         asyncApi = true
+      of "accepts-admission-reference":
+        acceptsAdmissionReference = true
       of "encoded-response":
         encodedResponses.add(val)
       of "common":
@@ -349,6 +356,9 @@ proc main(): int =
     return fail("--async-api needs kit --confined\n" & usage)
   if asyncApi and command notin ["kit", "exports"]:
     return fail("--async-api applies to kit and exports only\n" & usage)
+  if acceptsAdmissionReference and command notin ["kit", "describe"]:
+    return
+      fail("--accepts-admission-reference applies to kit and describe only\n" & usage)
   if encodedResponses.len > 0 and (command != "kit" or not asyncApi):
     return fail("--encoded-response needs kit --confined --async-api\n" & usage)
   if (configuration.len > 0) != (configurationRoot.len > 0) or
@@ -392,7 +402,8 @@ proc main(): int =
   of "describe":
     if checkDesc.len > 0:
       if commonDesc or primary.len > 0 or module.len > 0 or interfaces.len > 0 or
-          supporting.len > 0 or extends.len > 0 or configuration.len > 0:
+          supporting.len > 0 or extends.len > 0 or configuration.len > 0 or
+          acceptsAdmissionReference:
         return fail("describe --check takes the description alone\n" & usage)
       let data =
         try:
@@ -405,7 +416,7 @@ proc main(): int =
       return 0
     if commonDesc:
       if primary.len > 0 or module.len > 0 or interfaces.len > 0 or supporting.len > 0 or
-          extends.len > 0 or configuration.len > 0:
+          extends.len > 0 or configuration.len > 0 or acceptsAdmissionReference:
         return fail("describe --common takes no documents\n" & usage)
       let bytes = describe(commonDescribed()).valueOr:
         return fail(error)
@@ -452,15 +463,20 @@ proc main(): int =
           let own = set.binding.valueOr:
             return fail(error)
           own.module
-      let b = acceptBinding(name, primaryText, ifaceSources, suppSources, opts, earlier).valueOr:
+      var b = acceptBinding(name, primaryText, ifaceSources, suppSources, opts, earlier).valueOr:
         return fail("the module binding is not accepted: " & error)
+      b.acceptsAdmissionReference = acceptsAdmissionReference
       d = described(b, opts.system, config)
     else:
       let set = acceptContractSet(primaryText.get, ifaceSources, suppSources, opts).valueOr:
         return fail("the schema set is not accepted: " & error)
       if config.isSome and set.primary.model.role != srModule:
         return fail("--configuration needs a module binding\n" & usage)
-      d = described(set, opts.system, config)
+      if acceptsAdmissionReference and set.primary.model.role != srModule:
+        return fail(
+          "--accepts-admission-reference needs a provider module binding\n" & usage
+        )
+      d = described(set, opts.system, config, acceptsAdmissionReference)
     let bytes = describe(d).valueOr:
       return fail(error)
     let stem = d.cSchemaSet.headerName
@@ -583,6 +599,7 @@ proc main(): int =
         confined: confined,
         asyncApi: asyncApi,
         encodedResponses: encodedResponses,
+        acceptsAdmissionReference: acceptsAdmissionReference,
       )
       var configTypes = ""
       if configuration.len > 0:

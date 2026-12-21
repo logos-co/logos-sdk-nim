@@ -1,4 +1,4 @@
-{"spec": "spec-module-configuration.md", "rev": "6cac8335af8cea0e5d4e2f9ccb2e584c5b27a7c2", "extract": "core"}
+{"spec": "spec-module-configuration.md", "rev": "513c8faaeac02b35eb091ba41b5ee12f9cb6262e", "extract": "core"}
 {"id": "CFG-0017", "kind": "kw", "section": "§2", "heading": "2. Configuration Schema", "line": 76, "fingerprint": "a06aa853794d06b50acb6f0e4ec82b41", "text": "Runtime MUST parse and validate the CDDL document and MUST recompute both roots before accepting the binding."}
 {"id": "CFG-0019", "kind": "kw", "section": "§2", "heading": "2. Configuration Schema", "line": 76, "fingerprint": "0c4f18db02ade652edf5d53a628e8608", "text": "Runtime MUST reject the declaration on mismatch, unsupported schema content, an absent root rule, or a root that is not a valid configuration value schema."}
 {"id": "CFG-0063", "kind": "kw", "section": "§6", "heading": "6. Startup Delivery And Promotion", "line": 223, "fingerprint": "1d87420bf70b82be13fc391ea7364597", "text": "Before initialization, Runtime MUST select and snapshot one configuration record as the immutable value for that startup attempt."}

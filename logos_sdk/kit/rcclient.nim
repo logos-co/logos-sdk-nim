@@ -54,9 +54,11 @@ func failureOf(f: AbiFailure): RcFailure =
 func `$`*(f: RcFailure): string =
   $f.code & (if f.message.len > 0: ": " & f.message else: "")
 
-proc checkBinding*(rc: ptr LogosRuntimeControlBinding): Result[void, RcFailure] =
+proc checkBinding*(
+    rc: ptr LogosRuntimeControlBinding, expectedSchemaRoot = Opt.some(rcSchema().root)
+): Result[void, RcFailure] =
   ## [SPEC INTERFACE §5.2] The binding as its consumer checks it before use.
-  checkRuntimeControl(rc).mapErr(failureOf)
+  checkRuntimeControl(rc, expectedSchemaRoot).mapErr(failureOf)
 
 proc callBytes*(
     rc: ptr LogosRuntimeControlBinding, bare: string, params: openArray[byte]

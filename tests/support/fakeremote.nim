@@ -22,6 +22,7 @@
 import std/[atomics, locks, os, typedthreads]
 import logos_sdk_common/abi/[cstatus, types]
 import logos_sdk_common/base/entry
+import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/iface/outcome
 
 export atomics
@@ -33,6 +34,9 @@ type
     cmOk ## a binding
     cmRefuse ## NOT_AUTHORISED, fields left null
     cmNullState ## LOGOS_OK with a null state: a Runtime fault
+    cmWrongRoot ## LOGOS_OK with mismatched vtable.schemaRoot
+    cmRefuseDirtyValidUntil
+      ## NOT_AUTHORISED that wrongly wrote out_admission_valid_until
 
   CompleteMode* = enum
     cmInline ## the completion runs inside `submit`, before it returns (l.2011)
@@ -40,6 +44,7 @@ type
 
   FakeRemote* = object ## One remote binding the fake handed out.
     used*: bool
+    vtable*: LogosRuntimeControlVtable
     failed*: Atomic[bool] ## simulates a connection-lost / G575 failed binding
     releases*: Atomic[int]
     inFlight*: Atomic[int] ## vtable operations of this binding not yet returned
@@ -68,8 +73,11 @@ var
   connectMode*: ConnectMode
   completeMode*: CompleteMode
   delayMs*: int
+  admissionValidUntilOut*: uint64
   connects*: Atomic[int]
   nullOnEntry*: Atomic[int] ## connects whose two output fields were null on entry
+  validUntilZeroOnEntry*: Atomic[int]
+    ## connects whose `out_admission_valid_until` was non-null and 0 on entry
   waitingCalls*: Atomic[int] ## calls inside the fake, held
   remotes*: array[MaxRemotes, FakeRemote]
   nRemotes: Atomic[int]
@@ -88,10 +96,12 @@ proc resetFake*() =
     nCalls.store(0)
     connects.store(0)
     nullOnEntry.store(0)
+    validUntilZeroOnEntry.store(0)
     waitingCalls.store(0)
     connectMode = cmOk
     completeMode = cmInline
     delayMs = 0
+    admissionValidUntilOut = 0'u64
     holding = false
 
 proc holdCalls*() =
@@ -233,6 +243,7 @@ proc remoteConnectRemote(
     endpointLen: csize_t,
     root: ptr ContractRoot,
     outBinding: ptr LogosRuntimeControlBinding,
+    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE l.3873] Through a remote binding: INVALID_PARAMS.
   bindingEnter()
@@ -354,6 +365,7 @@ proc remoteObserveEnd(
 var remoteVtable = LogosRuntimeControlVtable(
   abiVersion: RuntimeControlVtableAbiVersion,
   structSize: csize_t(sizeof(LogosRuntimeControlVtable)),
+  schemaRoot: rcSchema().root,
   call: remoteCall,
   releaseResponse: remoteReleaseResponse,
   subscribe: remoteSubscribe,
@@ -373,24 +385,44 @@ proc localConnectRemote(
     endpointLen: csize_t,
     root: ptr ContractRoot,
     outBinding: ptr LogosRuntimeControlBinding,
+    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.cdecl.} =
   bindingEnter()
   connects.atomicInc()
   if outBinding.vtable == nil and outBinding.state == nil:
     nullOnEntry.atomicInc()
+  if outAdmissionValidUntil != nil and outAdmissionValidUntil[] == 0'u64:
+    validUntilZeroOnEntry.atomicInc()
   {.cast(gcsafe).}:
     case connectMode
     of cmRefuse:
       return status(ecNotAuthorised, "not authorised")
+    of cmRefuseDirtyValidUntil:
+      if outAdmissionValidUntil != nil:
+        outAdmissionValidUntil[] = 999'u64
+      return status(ecNotAuthorised, "not authorised")
     of cmNullState:
       outBinding.vtable = addr remoteVtable
+      return LogosResult()
+    of cmWrongRoot:
+      let i = nRemotes.fetchAdd(1)
+      rem(i).used = true
+      rem(i).vtable = remoteVtable
+      rem(i).vtable.schemaRoot = root[]
+      rem(i).vtable.schemaRoot[0] = rem(i).vtable.schemaRoot[0] xor 1'u8
+      outBinding.vtable = addr rem(i).vtable
+      outBinding.state = cast[pointer](uint(i + 1))
       return LogosResult()
     of cmOk:
       discard
   let i = nRemotes.fetchAdd(1)
   rem(i).used = true
   {.cast(gcsafe).}:
-    outBinding.vtable = addr remoteVtable
+    rem(i).vtable = remoteVtable
+    rem(i).vtable.schemaRoot = root[]
+    outBinding.vtable = addr rem(i).vtable
+    if outAdmissionValidUntil != nil:
+      outAdmissionValidUntil[] = admissionValidUntilOut
   outBinding.state = cast[pointer](uint(i + 1))
   LogosResult()
 

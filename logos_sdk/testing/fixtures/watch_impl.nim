@@ -341,7 +341,7 @@ proc probe(
     if int(request.route) >= s.nRoutes:
       return err(failure(ecInvalidParams, "no route"))
     let r = s.set.renewRoute(text(s.routeIds[request.route]))
-    ok(answer(codeOf(r), 0, (if r.isOk: r.get.route else: "")))
+    ok(answer(codeOf(r), 0, (if r.isOk: r.get.route.route else: "")))
   of 12:
     s.reported.store(0)
     let c = s.set.prepareRc(

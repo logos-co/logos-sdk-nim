@@ -142,8 +142,27 @@ proc whoCaller(
   let who = cast[ptr Who](invocation.state)
   outCaller[] = LogosCallerView(
     kind: CallerModule,
-    runtimeInstanceId: view(cstring(runtimeId)),
-    moduleInstanceId: view(who.id),
+    value: LogosCallerValue(
+      module: LogosCallerModule(
+        runtimeInstanceId: view(cstring(runtimeId)), moduleInstanceId: view(who.id)
+      )
+    ),
+  )
+  LogosResult()
+
+proc admissionWhoCaller(
+    invocation: ptr LogosInvocationContext, outCaller: ptr LogosCallerView
+): LogosResult {.cdecl, gcsafe, raises: [].} =
+  var admId: array[32, uint8]
+  for k in 0 ..< 32:
+    admId[k] = uint8(k + 1)
+  outCaller[] = LogosCallerView(
+    kind: CallerAdmission,
+    value: LogosCallerValue(
+      admission: LogosCallerAdmission(
+        targetRuntime: view(cstring(runtimeId)), admissionId: admId
+      )
+    ),
   )
   LogosResult()
 
@@ -175,9 +194,16 @@ var
   whoC = Who(id: "caller-c")
   whoR = Who(id: "reentry")
   whoVtable = LogosInvocationContextVtable(
-    abiVersion: 1,
+    abiVersion: InvocationContextAbiVersion,
     structSize: csize_t(sizeof(LogosInvocationContextVtable)),
     caller: whoCaller,
+    isCancelled: cancelledOp,
+    publish: whoPublish,
+  )
+  admissionWhoVtable = LogosInvocationContextVtable(
+    abiVersion: InvocationContextAbiVersion,
+    structSize: csize_t(sizeof(LogosInvocationContextVtable)),
+    caller: admissionWhoCaller,
     isCancelled: cancelledOp,
     publish: whoPublish,
   )
@@ -185,6 +211,7 @@ var
   ctxB = LogosInvocationContext(vtable: addr whoVtable, state: addr whoB)
   ctxC = LogosInvocationContext(vtable: addr whoVtable, state: addr whoC)
   ctxR = LogosInvocationContext(vtable: addr whoVtable, state: addr whoR)
+  ctxAdm = LogosInvocationContext(vtable: addr admissionWhoVtable, state: addr whoA)
 
 proc request[T](v: T): seq[byte] =
   encode(v).get
@@ -2035,3 +2062,31 @@ suite "consumert: Subscription and PreparedCall misuse hardening [IMPL]":
     check fakeCallReleases.load == 2
     check rs.close().isOk
     check h.release().isOk
+
+suite "ifc.kit.confined: RC v5 schema_root and IC v2 admission caller [IMPL]":
+  setup:
+    resetRuntime()
+
+  test "[IFC-0986] confined _MODULE_init rejects mismatched Runtime Control schema_root with VERSION_MISMATCH and null context":
+    var badVtable = rcVtable
+    badVtable.schemaRoot[0] = badVtable.schemaRoot[0] xor 1'u8
+    var badRc = LogosRuntimeControlBinding(vtable: addr badVtable, state: addr rcState)
+    var inp = ledgerInput()
+    inp.runtimeControl = addr badRc
+    var ctx = cast[ptr LogosModuleContext](addr rcState)
+    let r = ledgerInit(addr inp, addr ctx)
+    check ctx == nil
+    let st = checkOutcome(r, contextShape(ctx))
+    check st.isErr and st.error.code == ecVersionMismatch
+
+  test "[IMPL] confined non-opting provider rejects LOGOS_CALLER_ADMISSION in both plain and async handlers":
+    let ctx = openLedger()
+    activeContext = addr ctxAdm
+    let (plainCode, plainResp) = probe(ctx, 1)
+    check plainCode == ecOk
+    check plainResp.note == "MODULE_ERROR"
+    let (asyncCode, asyncResp) = wait(ctx, 1, millis = 1)
+    check asyncCode == ecOk
+    check asyncResp.note == "MODULE_ERROR"
+    activeContext = nil
+    ledgerDestroy(ctx)

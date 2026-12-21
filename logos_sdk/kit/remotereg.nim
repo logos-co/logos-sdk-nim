@@ -37,6 +37,9 @@ type
   Gate* = object ## One acquired binding.
     binding*: LogosRuntimeControlBinding
       ## caller-owned; its vtable and state are the Runtime's
+    admissionValidUntil*: uint64
+      ## [SPEC INTERFACE §5.2] verified Open Admission deadline (Unix ms), or 0
+      ## for Mutual Runtime Enrollment
     lock*: Lock
     idle*: Cond ## signalled when `active` drops to 0 while closing
     active*: int ## vtable operations on `binding` that have not returned

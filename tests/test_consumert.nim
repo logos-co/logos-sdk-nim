@@ -15,6 +15,7 @@
 import unittest2
 import logos_sdk/testing/generated/meter_module_calls
 import logos_sdk/codegen/consumert
+import logos_sdk/kit/routes
 
 const Changed = "meter.changed_event"
 
@@ -484,3 +485,120 @@ suite "an unsubscription the binding refuses":
     check b.close().error.code == ecNotReady
     deliver(Good) # a sanitizer run sees a freed state here
     check got.events == 0
+
+  test "[IMPL] renewRoute surfaces optional renewal_session_outcome alongside the renewed route":
+    var renewBytes {.global.}: seq[byte]
+    proc rcCallRenew(
+        binding: ptr LogosRuntimeControlBinding,
+        `method`: cstring,
+        params: ptr UncheckedArray[uint8],
+        paramsLen: csize_t,
+        outResp: ptr ptr UncheckedArray[uint8],
+        outLen: ptr csize_t,
+    ): LogosResult {.cdecl, gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        let buf = cast[ptr UncheckedArray[uint8]](allocShared0(renewBytes.len))
+        copyMem(buf, unsafeAddr renewBytes[0], renewBytes.len)
+        outResp[] = buf
+        outLen[] = csize_t(renewBytes.len)
+      LogosResult()
+
+    proc rcReleaseResp(
+        binding: ptr LogosRuntimeControlBinding,
+        resp: ptr UncheckedArray[uint8],
+        len: csize_t,
+    ) {.cdecl, gcsafe, raises: [].} =
+      deallocShared(resp)
+
+    proc rcDummyMat(
+        binding: ptr LogosRuntimeControlBinding,
+        routeId: cstring,
+        root: ptr ContractRoot,
+        schema: ptr UncheckedArray[uint8],
+        schemaLen: csize_t,
+        outRoute: ptr LogosRouteHandle,
+    ): LogosResult {.cdecl, gcsafe, raises: [].} =
+      LogosResult(code: CErrorCode(ord(ecNotReady)))
+
+    proc rcDummyConn(
+        binding: ptr LogosRuntimeControlBinding,
+        endpoint: ptr UncheckedArray[uint8],
+        endpointLen: csize_t,
+        root: ptr ContractRoot,
+        outBinding: ptr LogosRuntimeControlBinding,
+        outValidUntil: ptr uint64,
+    ): LogosResult {.cdecl, gcsafe, raises: [].} =
+      LogosResult(code: CErrorCode(ord(ecNotReady)))
+
+    proc rcDummyRel(
+        binding: ptr LogosRuntimeControlBinding
+    ) {.cdecl, gcsafe, raises: [].} =
+      discard
+
+    proc rcDummyPrep(
+        binding: ptr LogosRuntimeControlBinding,
+        `method`: cstring,
+        params: ptr UncheckedArray[uint8],
+        paramsLen: csize_t,
+        options: ptr LogosAsyncOptions,
+        callbacks: ptr LogosAsyncCallbacks,
+        outCall: ptr LogosAsyncCall,
+    ): LogosResult {.cdecl, gcsafe, raises: [].} =
+      LogosResult(code: CErrorCode(ord(ecNotReady)))
+
+    var renewRcVtable = LogosRuntimeControlVtable(
+      abiVersion: RuntimeControlVtableAbiVersion,
+      structSize: csize_t(sizeof(LogosRuntimeControlVtable)),
+      schemaRoot: rcSchema().root,
+      call: rcCallRenew,
+      releaseResponse: rcReleaseResp,
+      subscribe: bSubscribe,
+      unsubscribe: bUnsubscribe,
+      materializeRoute: rcDummyMat,
+      connectRemote: rcDummyConn,
+      release: rcDummyRel,
+      prepareCall: rcDummyPrep,
+      observeSubscriptionEnd: bObserveSubEnd,
+    )
+    var renewRc =
+      LogosRuntimeControlBinding(vtable: addr renewRcVtable, state: addr state)
+    let rs = newRouteSet(addr renewRc).get
+    let rec = LogosNSRuntimeControlRouteRecord(
+      route: "r-1",
+      consumer: LogosNSRuntimeConsumerReference(
+        kind:
+          LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address,
+        arm_logos_NS_runtime_Module_instance_address: LogosNSRuntimeModuleInstanceAddress(
+          runtime_instance_id: "rt-1", module_instance_id: "mod-1"
+        ),
+      ),
+      target_provider: LogosNSRuntimeModuleProviderAddress(provider: "prov-1"),
+      module: "meter_module",
+      access: LogosNSRuntimeControlRouteAccess(),
+      state:
+        LogosNSRuntimeControlRouteState(kind: LogosNSRuntimeControlRouteStateKind.Ready),
+    )
+    # Same-Runtime renewal: `session` omitted.
+    renewBytes = encode(LogosNSRuntimeControlRenewRouteResponse(route: rec)).get
+    let sameRt = rs.renewRoute("r-1").get
+    check sameRt.route.route == "r-1"
+    check sameRt.session.isNone
+    # Remote renewal: `session` carries `renewal_session_continued`.
+    let continued = LogosNSRuntimeControlRenewalSessionOutcome(
+      kind:
+        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_continued,
+      arm_logos_NS_runtime_control_Renewal_session_continued: LogosNSRuntimeControlRenewalSessionContinued(
+        revision: 2'u64, expires_at: 1_700_000_000_000'u64, valid_for_ms: 60_000'u64
+      ),
+    )
+    renewBytes = encode(
+      LogosNSRuntimeControlRenewRouteResponse(route: rec, session: Opt.some(continued))
+    ).get
+    let remoteRt = rs.renewRoute("r-1").get
+    check remoteRt.route.route == "r-1"
+    check remoteRt.session.isSome
+    check remoteRt.session.get.kind ==
+      LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_continued
+    check remoteRt.session.get.arm_logos_NS_runtime_control_Renewal_session_continued.revision ==
+      2'u64
+    check rs.close().isOk
