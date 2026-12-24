@@ -87,8 +87,8 @@ type
       ## prepared Runtime Control calls wait for `finish`; else they complete in `submit`
     hook*: MockHook
       ## before a call is answered (its name), a handle made ("materialize"), a route's
-      ## call answered ("route"), a handle released ("route release"), and the binding
-      ## released ("release")
+      ## call answered ("route"), a subscription ended by its consumer ("unsubscribe"), a
+      ## handle released ("route release"), and the binding released ("release")
     hookUser*: pointer
     sent*: Atomic[int] ## for a test that publishes
     late*: Atomic[int] ## operations after the binding's release
@@ -427,6 +427,8 @@ proc routeUnsubscribe(
 ): LogosResult {.cdecl, gcsafe, raises: [].} =
   let h = handleOf(route)
   h.unsubscribes += 1
+  if h.rc.hook != nil:
+    h.rc.hook(h.rc, "unsubscribe")
   h.rc.beginPublish()
   acquire(h.lock)
   for s in h.subs.mitems:

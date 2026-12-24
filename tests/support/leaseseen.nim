@@ -39,6 +39,16 @@ proc newSeen*(rc: ptr MockRc): ptr Seen =
   result.endCode.store(-1)
   result.subEndCode.store(-1)
 
+proc awaitGate*(s: ptr Seen) =
+  ## Waits for `gate`, longer than any `eventually` of a test: else a check that should
+  ## fail with this callback still running passes once it gives up.
+  for _ in 0 ..< 4:
+    if eventually(
+      proc(): bool =
+        s.gate.load
+    ):
+      return
+
 proc note*(s: ptr Seen, what: string) =
   acquire(s.lock)
   for i in 0 ..< min(what.len, 31):

@@ -203,10 +203,7 @@ suite "confined route lease: opens and renewals in the background (ROUTE-LEASE R
       if what == "renew_route":
         let s = cast[S](rc.hookUser)
         s.invalid.store(1)
-        discard eventually(
-          proc(): bool =
-            s.gate.load
-        )
+        s.awaitGate()
     var t: Thread[S]
     createThread(t, readBlocking, s)
     check soon(s.invalid.load == 1)
@@ -485,10 +482,7 @@ suite "confined route lease: ends (ROUTE-LEASE R4, R8)":
       if what == "materialize":
         let s = cast[S](rc.hookUser)
         s.invalid.store(1)
-        discard eventually(
-          proc(): bool =
-            s.gate.load
-        )
+        s.awaitGate()
     let waits = i.start(readOnce)
     check soon(s.invalid.load == 1)
     s.invalid.store(0)

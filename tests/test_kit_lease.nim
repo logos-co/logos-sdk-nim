@@ -618,10 +618,7 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
     let sub = r.lease.listen(r.seen)
     r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
       s.got.store(1)
-      discard eventually(
-        proc(): bool =
-          s.gate.load
-      )
+      s.awaitGate()
     var t: Thread[Work]
     createThread(t, publishOne, Work(r: r))
     check soon(r.seen.got.load == 1)
@@ -641,16 +638,37 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
     check sub.unsubscribe().isOk
     r.done()
 
+  test "what the new part brings during a move comes after what the old one had left":
+    let r = rig()
+    let sub = r.lease.listen(r.seen)
+    r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      s.got.store(1)
+      s.awaitGate()
+    r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      if what == "unsubscribe" and rc.made.load == 2:
+        rc.handles[1].addr.deliver(4)
+        rc.handles[0].addr.deliver(3)
+    var t: Thread[Work]
+    createThread(t, publishOne, Work(r: r))
+    check soon(r.seen.got.load == 1)
+    r.rc.handles[0].addr.deliver(2)
+    r.replace()
+    check soon(r.rc.handles[0].addr.subscriptions == 0)
+    r.seen.gate.store(true)
+    joinThread(t)
+    check soon(r.seen.count == 4)
+    check r.seen.events == @[1'u64, 2, 3, 4]
+    r.rc.hook = nil
+    check sub.unsubscribe().isOk
+    r.done()
+
   test "an end that waits is told once, after the events, whichever part it came to":
     for own in [true, false]:
       let r = rig()
       discard r.lease.listen(r.seen)
       r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
         s.got.store(1)
-        discard eventually(
-          proc(): bool =
-            s.gate.load
-        )
+        s.awaitGate()
       r.seen.inSubEnd = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
         s.endCode.store(s.count)
       var t: Thread[Work]
@@ -685,10 +703,7 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
         s.got += 1
         if s.got.load > 1:
           return
-        discard eventually(
-          proc(): bool =
-            s.gate.load
-        )
+        s.awaitGate()
         case s.endCode.load
         of 1:
           discard s.lease.close()
@@ -733,10 +748,7 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
       r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
         s.got += 1
         if s.got.load == 1:
-          discard eventually(
-            proc(): bool =
-              s.gate.load
-          )
+          s.awaitGate()
       var t, more, closer: Thread[Work]
       createThread(t, publishOne, Work(r: r))
       check soon(r.seen.got.load == 1)
@@ -752,7 +764,6 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
       else:
         r.replace()
         check soon(r.rc.handles[1].addr.subscriptions == 0)
-      check not r.seen.gate.load
       r.seen.gate.store(true)
       joinThread(t)
       joinThread(more)
@@ -870,10 +881,7 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
     r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
       if what == "establish_route":
         let s = cast[ptr Seen](rc.hookUser)
-        for _ in 0 ..< 2_000:
-          if s.gate.load:
-            break
-          sleep(2)
+        s.awaitGate()
     var stop: Atomic[bool]
     var bad, served: Atomic[int]
     var ts: array[6, Thread[Work]]
@@ -938,10 +946,7 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
         # The other call has its handle before the renewal begins, and is refused
         # while that runs.
         s.invalid.store(1)
-        discard eventually(
-          proc(): bool =
-            s.gate.load
-        )
+        s.awaitGate()
         rc.handles[0].code.store(int32(ord(ecNotReady)))
     r.rc.renewCode.store(int32(ord(ecNotReady)))
     r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
@@ -1000,9 +1005,7 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
       let s = cast[ptr Seen](rc.hookUser)
       if what == "renew_route":
         s.got.store(1)
-        # Longer than any wait below: a renewal that settles wakes the uses too.
-        while not s.gate.load:
-          sleep(1)
+        s.awaitGate()
       elif what == "route release" and s.got.load == 1:
         let served = eventually(
           proc(): bool =
@@ -1036,10 +1039,7 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
       if what == "establish_route":
         let s = cast[ptr Seen](rc.hookUser)
         s.got.store(1)
-        for _ in 0 ..< 2_000:
-          if s.gate.load:
-            break
-          sleep(2)
+        s.awaitGate()
     var stop: Atomic[bool]
     var bad, served: Atomic[int]
     var t: Thread[Work]
