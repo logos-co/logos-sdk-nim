@@ -276,6 +276,28 @@ suite "confined route lease: opens and renewals in the background (ROUTE-LEASE R
     i.done()
 
 suite "confined route lease: calls (ROUTE-LEASE R7)":
+  test "a blocking call or renewal is refused and starts nothing [G1413]":
+    var (i, rc, s) = made()
+    # No route yet, a renewal due, and a handle that ended.
+    for state in 0 .. 2:
+      if state == 1:
+        i.runAsync(readOnce)
+        rc.advance(Renewed)
+      elif state == 2:
+        rc.handles[0].addr.endHandle(ecTransport)
+        i.settle()
+      let calls = rc.prepared.load
+      i.run(
+        proc(s: S) {.nimcall, gcsafe, raises: [].} =
+          must s.lease.invoke(MeterReadRequest(channel: 1)).error.code == ecNotReady
+          must s.lease.renewNow().error.code == ecNotReady
+      )
+      i.settle()
+      check rc.prepared.load == calls
+      check rc.renews.load == 0 and rc.establishes.load == min(state, 1)
+      check rc.made.load == min(state, 1) and s.replaced.load == 0
+    i.done()
+
   test "once more on another handle, and only what is safe":
     var (i, rc, s) = made()
     i.runAsync(readOnce)
@@ -292,6 +314,30 @@ suite "confined route lease: calls (ROUTE-LEASE R7)":
     rc.renewCode.store(int32(ord(ecTransport)))
     i.runAsync(readOnce)
     check s.got.load == -ord(ecNotAuthorised)
+    i.done()
+
+  test "in a handler: the same handle once it returned, and no renewal":
+    var (i, rc, s) = made()
+    i.run(
+      proc(s: S) {.nimcall, gcsafe, raises: [].} =
+        discard s.lease.handle()
+    )
+    check soon(rc.made.load == 1)
+    i.runAsync(readOnce)
+    i.run(listenHere)
+    s.got.store(0)
+    s.inEvent = proc(s: S) {.nimcall, gcsafe, raises: [].} =
+      proc call(s: S) {.async: (raises: []).} =
+        try:
+          await s.readOnce()
+        except CancelledError:
+          discard
+
+      asyncSpawn call(s)
+    rc.publish(1)
+    check soon(s.got.load == 1)
+    check rc.renews.load == 0 and rc.made.load == 1
+    s.inEvent = noteThread
     i.done()
 
   test "a cancelled call: at once while it waits, and by the Runtime in flight":

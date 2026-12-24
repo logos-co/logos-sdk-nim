@@ -435,6 +435,74 @@ suite "route lease: calls once more (ROUTE-LEASE R7)":
     check r.rc.renews.load == 1
     r.done()
 
+  test "in a handler of its route: another handle, no second route, no event lost [G1413]":
+    let r = rig()
+    let sub = r.lease.listen(r.seen)
+    r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      if s.count == 1:
+        for v in [2'u64, 3]:
+          s.rc.publish(v)
+        let a = s.lease.invoke(MeterReadRequest(channel: 1))
+        s.got.store(
+          if a.isOk:
+            int(a.unsafeGet.reading.value) + 1
+          else:
+            -1
+        )
+        s.rc.publish(4)
+    r.rc.handles[0].addr.deliver(1)
+    check soon(r.seen.count >= 4)
+    # The last one twice, when it came while both parts were there.
+    check r.seen.events.deduplicate(isSorted = true) == @[1'u64, 2, 3, 4]
+    check r.seen.got.load == 2 # the second handle served it
+    check r.rc.establishes.load == 1
+    check r.rc.renews.load == 1
+    check r.seen.subEnded.load == 0
+    check sub.unsubscribe().isOk
+    r.done()
+
+  test "in a handler, a refused renewal opens nothing and the first failure stands":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    r.rc.renewCode.store(int32(ord(ecNotAuthorised)))
+    r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      let a = s.lease.invoke(MeterReadRequest(channel: 1))
+      s.got.store(
+        if a.isOk:
+          1
+        else:
+          -ord(a.unsafeError.code)
+      )
+    r.rc.handles[0].addr.deliver(1)
+    check r.seen.got.load == NotReady # the SDK's own refusal, not the renewal's
+    check r.rc.establishes.load == 1
+    check r.rc.made.load == 1
+    check r.lease.read == 0 # and the handle does not count as ended
+    check r.rc.establishes.load == 1
+    r.done()
+
+  test "in a handler, a handle that ends during the renewal has ended: a new route":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    r.rc.renewCode.store(int32(ord(ecNotReady)))
+    r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      if what == "renew_route":
+        rc.handles[0].addr.endHandle(ecNotReady)
+    r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      let a = s.lease.invoke(MeterReadRequest(channel: 1))
+      s.got.store(
+        if a.isOk:
+          int32(a.unsafeGet.reading.value)
+        else:
+          -1
+      )
+    r.rc.handles[0].addr.deliver(1)
+    check r.seen.got.load == 1
+    check r.rc.renews.load == 1
+    check r.rc.establishes.load == 2
+    r.rc.hook = nil
+    r.done()
+
 # Subscriptions ----------------------------------------------------------------------------
 
 type Work = object

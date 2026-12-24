@@ -108,9 +108,24 @@ proc onDone[Q, R](
   s.outcome = outcome
   callSoon(released[Q, R], user)
 
+proc startLater[Q, R](arg: pointer) {.gcsafe, raises: [].} =
+  let s = cast[LeaseCall[Q, R]](arg)
+  let h = s.handle
+  if s.cancelled:
+    s.finish()
+  else:
+    s.start(h)
+  untake(h)
+
 proc start[Q, R](s: LeaseCall[Q, R], h: RouteHandle) =
   mixin prepareInvoke
   s.handle = h
+  if insideCallbackOf(h):
+    # A handler of this route: the handle takes no call in it (the handler rule), and
+    # takes this one once it has returned. That is no refusal, and costs no renewal.
+    holdHandle(h)
+    discard setTimer(Moment.fromNow(1.milliseconds), startLater[Q, R], cast[pointer](s))
+    return
   let c = prepareInvoke(h, s.request, onDone[Q, R], cast[pointer](s), s.timeoutMs)
   if c.isErr:
     s.outcome = Result[R, InvocationFailure].err(c.unsafeError)

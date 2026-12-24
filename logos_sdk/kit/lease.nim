@@ -115,6 +115,7 @@ type
     kind*: NeedKind
     ms*: uint64 ## the least the handle must have left; 0: any time
     refused*: RouteHandle ## the handle that refused its call
+    inHandler*: bool ## it did because the call was made in a handler of its route
 
   Bytes = object ## In shared memory.
     data: ptr UncheckedArray[byte]
@@ -166,6 +167,8 @@ type
     serial: uint64
     reopen: bool ## an open; else a renewal
     gone: bool ## no handle, its end was reported, or it refused the call
+    inHandler: bool
+      ## `gone` only by a refusal in a handler of its route (R7). Under the lock
     onDemand: bool ## `renewNow`, with a live handle
     start: LeaseTime
     call: PreparedCall ## under the lock: the confined form's, until its step ran
@@ -381,6 +384,13 @@ func shortFailure(): InvocationFailure =
 
 func emptyFailure(): InvocationFailure =
   failure(ecInvalidParams, "a null route lease")
+
+func blockingRefused(): InvocationFailure =
+  ## [ROUTE-LEASE R7] Not the Runtime's: no handle was asked.
+  failure(
+    ecNotReady,
+    "a blocking call through a route lease on a confined module's thread: use invokeAsync (kit/confinedlease)",
+  )
 
 # References ------------------------------------------------------------------------
 
@@ -631,9 +641,16 @@ proc beginLocked(l: RouteLease, need: Need, t: LeaseTime) =
   l.job.serial = l.started
   l.job.reopen = not l.opened or l.routeOver
   l.job.gone = not l.hasHandle(need.refused)
+  l.job.inHandler = need.inHandler and l.hasHandle(nil)
   l.job.onDemand = need.kind == ndNow and l.lives(need.refused, t)
   l.job.start = t
   l.ref1()
+
+proc joinLocked(l: RouteLease, need: Need) =
+  ## A use whose call the Runtime refused on the current handle waits for a renewal that
+  ## a call in a handler began: from now on a refused renewal re-opens (R4).
+  if need.refused != nil and not need.inHandler and need.refused == l.current:
+    l.job.inHandler = false
 
 proc putPlan(l: RouteLease, plan: LeasePlan) =
   let j = addr l.job
@@ -689,9 +706,15 @@ proc readRenewed(
     let code = r.unsafeError.code
     plan.failure = Opt.some(r.unsafeError)
     # [ROUTE-LEASE R4; G1408; SPEC RUNTIME l.2840] A refusal alone does not say that the
-    # route ended.
+    # route ended. [ROUTE-LEASE R7; G1413] Nor does a call that this SDK refused in a
+    # handler of the route: that handle lives.
     let refused = asked and (code == ecNotAuthorised or code == ecNotReady)
-    if refused and not dead and (gone or l.term.left(t) <= 0):
+    let ended =
+      if l.job.inHandler:
+        not l.hasHandle(nil)
+      else:
+        gone
+    if refused and not dead and (ended or l.term.left(t) <= 0):
       l.routeOver = true
       l.routeRefusal = Opt.some(code)
       l.job.reopen = true
@@ -1705,6 +1728,7 @@ proc acquireBlocking(
         waitedFor = 0
     if not done:
       if l.renewing:
+        l.joinLocked(need)
         # [G348] Rather than take a handle that may end first.
         waitedFor = l.started
         while l.settled < waitedFor and not l.closed and not l.isOver:
@@ -1760,6 +1784,8 @@ proc acquireHere(
     if step == lsRenew and not l.renewing:
       l.beginLocked(need, t)
       begins = true
+    elif l.renewing:
+      l.joinLocked(need)
     if lives and (
       (need.kind == ndHandle and l.term.fits(t, need.ms)) or
       (need.kind == ndDue and step != lsRenew)
@@ -1849,8 +1875,12 @@ proc handleInstead*(
 ): Result[RouteHandle, InvocationFailure] =
   ## [ROUTE-LEASE R7] A handle other than `refused`, which refused a call with a code that
   ## `retryIsSafe` allows: after a renewal, or an open when the route ended. The failure
-  ## when there is none.
-  result = lease.take(Need(ms: needsMs, refused: refused))
+  ## when there is none. Inside a handler of `refused` it opens no route: the refusal may
+  ## be this SDK's own (`codegen/consumert`, the handler rule), and only a renewal gives
+  ## another handle there.
+  result = lease.take(
+    Need(ms: needsMs, refused: refused, inHandler: insideCallbackOf(refused))
+  )
   if result.isOk:
     untake(result.unsafeGet)
 
@@ -1887,7 +1917,9 @@ proc renewNow*(lease: RouteLease): Result[void, InvocationFailure] =
   ## that gained nothing. For a listener whose provider ends an admission that had no
   ## traffic for a while (R11). OK when the Runtime renewed the route and the lease has a
   ## handle, also when nothing was gained. While a renewal runs it takes that one's answer.
-  ## On a confined module's thread use `renewNowAsync`.
+  ## Refused on a confined module's thread: use `renewNowAsync` there.
+  if onConfinedThread() and not lease.inHook:
+    return err(blockingRefused())
   let r = lease.take(Need(kind: ndNow))
   if r.isErr:
     return err(r.unsafeError)
@@ -1940,15 +1972,24 @@ proc invoke*[Q](lease: RouteLease, request: Q, needsMs = 0'u64): auto =
   ## handle calls it, on the lease's handle, and once more on another one when that refused
   ## it with a code that `retryIsSafe` allows. `needsMs`: the least the handle must have
   ## left. It may block on a renewal or an open.
+  ##
+  ## Inside a handler of the lease's own route the handle refuses a call (the
+  ## handler rule), and the lease makes it on another handle for the same route: each such
+  ## call costs a renewal, a handle and a move of the subscriptions. When that renewal is
+  ## refused, the first failure stands. Better make the call after the handler.
+  ##
+  ## On a confined module's thread it is refused NOT_READY, and starts nothing.
   mixin invoke
   type Answer = typeof(invoke(RouteHandle(nil), request))
+  if onConfinedThread():
+    return Answer.err(blockingRefused())
   let h = lease.take(Need(ms: needsMs)).valueOr:
     return Answer.err(error)
   var first = invoke(h, request)
   untake(h)
   if first.isOk or not retryIsSafe(first.unsafeError.code):
     return first
-  let other = lease.take(Need(ms: needsMs, refused: h)).valueOr:
+  let other = lease.take(Need(ms: needsMs, refused: h, inHandler: insideCallbackOf(h))).valueOr:
     return first
   if other == h:
     untake(other)
