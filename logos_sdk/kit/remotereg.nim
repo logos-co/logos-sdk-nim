@@ -10,8 +10,14 @@
 ## - Each call prepared on a gate is a `PreparedNode` and each handler given
 ##   to it a `HandlerNode`. Their addresses are stable: they are the
 ##   trampolines' user data, and the Runtime keeps a prepared call by address.
-## - `endRegistry` is the glue's part of IFC-0503 and IFC-0504. It releases
-##   every call not yet released, then every binding not yet released, each
+## - A `RouteSet` over a gate is a `GateUser` of it: the binding's release ends the
+##   set, and the leases it holds, first (ROUTE-LEASE R11).
+## - A route lease's own threads (`startHelper`) and what it has to release in any
+##   case (`Final`: a Runtime Control call in flight, a lease nobody closed) are
+##   known here too, so that the module's stop finds them also when nobody closed
+##   the lease or its set (ROUTE-LEASE R8).
+## - `endRegistry` is the glue's part of IFC-0503 and IFC-0504. It joins the
+##   helper threads, runs the `Final`s, then releases every call not yet released, then every binding not yet released, each
 ##   once, then frees the memory. It runs after the author's `destroyModule`
 ##   and before `_MODULE_destroy` returns, and before a failed `_MODULE_init`
 ##   returns that failure. Then nothing of the instance runs, so nothing it
@@ -22,8 +28,9 @@
 
 {.push raises: [], gcsafe.}
 
-import std/locks
+import std/[atomics, locks, typedthreads]
 import logos_sdk_common/abi/types
+import ../codegen/handover
 
 proc cCalloc(n, size: csize_t): pointer {.importc: "calloc", header: "<stdlib.h>".}
 proc cFree(p: pointer) {.importc: "free", header: "<stdlib.h>".}
@@ -31,7 +38,9 @@ proc cFree(p: pointer) {.importc: "free", header: "<stdlib.h>".}
 type
   GateState* = enum
     gsOpen ## operations are admitted
-    gsClosing ## `release` has begun: none is admitted, and it waits for the active ones
+    gsClosing
+      ## `release` has begun: only its own operations are admitted, and it waits for
+      ## the active ones
     gsReleased ## the Runtime's `release` has been called, once
 
   Gate* = object ## One acquired binding.
@@ -46,7 +55,49 @@ type
     state*: GateState
     calls*: ptr PreparedNode
     handlers*: ptr HandlerNode
+    users*: ptr GateUser ## under `lock`: the route sets over it
+    dispatch*: Dispatcher ## the instance's: a confined kit's module thread, or none
+    registry*: pointer
+    release*: ptr GateRelease ## under `lock`: a release that a confined thread runs
     next*: ptr Gate
+
+  GateUserOps* = object
+    ## [ROUTE-LEASE R11] What a binding's release asks of a route set over it. Never
+    ## called under a lock.
+    inside*: proc(user: pointer): bool {.nimcall, gcsafe, raises: [].}
+      ## a callback of something it holds runs on this thread
+    holdsLeases*: proc(user: pointer): bool {.nimcall, gcsafe, raises: [].}
+      ## ending it takes more than this thread
+    windDown*: proc(user: pointer, wait: bool): bool {.nimcall, gcsafe, raises: [].}
+      ## Ends its leases, then the set. True once done. Without `wait` it is asked
+      ## again after each `pokeGate`; with it, it returns at the end.
+
+  GateUser* = object
+    ops*: ptr GateUserOps
+    user*: pointer
+    next*, prev*: ptr GateUser
+
+  GateDone* = proc(user: pointer, done: bool) {.nimcall, gcsafe, raises: [].}
+    ## A release's end; not `done` when the module's stop came first.
+
+  GateRelease* = object ## One release that runs as tasks of the module thread.
+    task*: TaskNode
+    gate*: ptr Gate
+    posted*: bool ## under the gate's lock
+    onDone*: GateDone
+    user*: pointer
+
+  Helper* = object ## One thread that `startHelper` started.
+    thread: Thread[ptr Helper]
+    run: proc(arg: pointer) {.nimcall, gcsafe, raises: [].}
+    arg: pointer
+    done: Atomic[bool]
+    next: ptr Helper
+
+  Final* = object ## What `endRegistry` ends when nothing else did.
+    run*: proc(f: ptr Final) {.nimcall, gcsafe, raises: [].}
+    linked: bool
+    next, prev: ptr Final
 
   PreparedNode* = object ## One call prepared on a gate.
     call*: LogosAsyncCall
@@ -66,6 +117,8 @@ type
   Registry* = object
     lock*: Lock
     gates*: ptr Gate
+    helpers: ptr Helper ## under `lock`
+    finals: ptr Final ## under `lock`
 
 proc newRegistry*(): pointer =
   ## A registry for one instance, or nil when memory ran out.
@@ -99,6 +152,188 @@ proc register*(r: pointer, g: ptr Gate) =
   reg.gates = g
   release(reg.lock)
 
+# Operations on a gate ------------------------------------------------------------------
+
+proc beginGate*(g: ptr Gate, own = false): bool =
+  ## [SPEC l.3893; IFC-0505, IFC-0507] One operation on the gate's binding begins.
+  ## False once its release has begun, except for the release's `own` ones, which
+  ## come before the Runtime's. A nil gate is the instance's own binding, which is
+  ## never released. Pair with `endGate`.
+  if g == nil:
+    return true
+  acquire(g.lock)
+  result = g.state == gsOpen or (own and g.state == gsClosing)
+  if result:
+    inc g.active
+  release(g.lock)
+
+proc isOpen*(g: ptr Gate): bool =
+  if g == nil:
+    return true
+  acquire(g.lock)
+  result = g.state == gsOpen
+  release(g.lock)
+
+proc pokeGate*(g: ptr Gate) =
+  ## Something that the gate's release may wait for has ended.
+  if g == nil:
+    return
+  acquire(g.lock)
+  let r = g.release
+  let post = r != nil and not r.posted
+  if post:
+    r.posted = true
+  release(g.lock)
+  if post:
+    discard g.dispatch.post(g.dispatch.context, addr r.task)
+
+proc endGate*(g: ptr Gate) =
+  if g == nil:
+    return
+  acquire(g.lock)
+  dec g.active
+  let idle = g.active == 0 and g.state == gsClosing
+  if idle:
+    broadcast(g.idle)
+  release(g.lock)
+  if idle:
+    pokeGate(g)
+
+proc addUser*(g: ptr Gate, u: ptr GateUser): bool =
+  ## False once the gate's release has begun.
+  acquire(g.lock)
+  result = g.state == gsOpen
+  if result:
+    u.prev = nil
+    u.next = g.users
+    if g.users != nil:
+      g.users.prev = u
+    g.users = u
+  release(g.lock)
+
+proc removeUser*(g: ptr Gate, u: ptr GateUser) =
+  acquire(g.lock)
+  if u.prev != nil:
+    u.prev.next = u.next
+  elif g.users == u:
+    g.users = u.next
+  if u.next != nil:
+    u.next.prev = u.prev
+  u.next = nil
+  u.prev = nil
+  release(g.lock)
+
+# Helper threads and finals ------------------------------------------------------------
+
+var thisHelper {.threadvar.}: ptr Helper ## on a helper thread, its own
+
+proc helperMain(h: ptr Helper) {.thread.} =
+  thisHelper = h
+  h.run(h.arg)
+  h.done.store(true, moRelease)
+
+proc reapLocked(reg: ptr Registry): ptr Helper =
+  ## Takes the helpers that have ended out of the list, for a join.
+  var at = addr reg.helpers
+  while at[] != nil:
+    let h = at[]
+    if h.done.load(moAcquire):
+      at[] = h.next
+      h.next = result
+      result = h
+    else:
+      at = addr h.next
+
+proc joinAll(first: ptr Helper) =
+  var h = first
+  while h != nil:
+    let next = h.next
+    joinThread(h.thread)
+    cFree(h)
+    h = next
+
+proc startHelper*(
+    r: pointer, run: proc(arg: pointer) {.nimcall, gcsafe, raises: [].}, arg: pointer
+): bool =
+  ## [ROUTE-LEASE R8] Runs `run(arg)` on a thread of its own, which `endRegistry`
+  ## joins. False when no thread could be started.
+  let reg = cast[ptr Registry](r)
+  if reg == nil:
+    return false
+  let h = cast[ptr Helper](cCalloc(1, csize_t(sizeof(Helper))))
+  if h == nil:
+    return false
+  h.run = run
+  h.arg = arg
+  acquire(reg.lock)
+  let ended = reapLocked(reg)
+  # Under the lock: whoever joins finds the thread started.
+  result =
+    try:
+      createThread(h.thread, helperMain, h)
+      true
+    except ResourceExhaustedError:
+      false
+  if result:
+    h.next = reg.helpers
+    reg.helpers = h
+  release(reg.lock)
+  if not result:
+    cFree(h)
+  joinAll(ended)
+
+proc addFinal*(r: pointer, f: ptr Final) =
+  ## `f.run` is called by `endRegistry`, unless `dropFinal` came first.
+  let reg = cast[ptr Registry](r)
+  if reg == nil:
+    return
+  acquire(reg.lock)
+  f.prev = nil
+  f.next = reg.finals
+  if reg.finals != nil:
+    reg.finals.prev = f
+  reg.finals = f
+  f.linked = true
+  release(reg.lock)
+
+proc dropFinal*(r: pointer, f: ptr Final) =
+  let reg = cast[ptr Registry](r)
+  if reg == nil:
+    return
+  acquire(reg.lock)
+  if f.linked:
+    f.linked = false
+    if f.prev != nil:
+      f.prev.next = f.next
+    else:
+      reg.finals = f.next
+    if f.next != nil:
+      f.next.prev = f.prev
+  release(reg.lock)
+
+proc joinHelpers*(r: pointer): bool =
+  ## Joins every helper, those that they start included. False on one of them, which
+  ## it leaves out.
+  let reg = cast[ptr Registry](r)
+  result = true
+  while true:
+    acquire(reg.lock)
+    var others: ptr Helper = nil
+    var at = addr reg.helpers
+    while at[] != nil:
+      let h = at[]
+      if h == thisHelper:
+        result = false
+        at = addr h.next
+      else:
+        at[] = h.next
+        h.next = others
+        others = h
+    release(reg.lock)
+    if others == nil:
+      return
+    joinAll(others)
+
 proc endRegistry*(r: pointer) =
   ## [SPEC INTERFACE l.3891-3892, l.2005; IFC-0503, IFC-0504] Every call and
   ## every binding the instance has not released, released once, then the
@@ -106,9 +341,23 @@ proc endRegistry*(r: pointer) =
   if r == nil:
     return
   let reg = cast[ptr Registry](r)
+  # [ROUTE-LEASE R8] First the threads, which use the bindings; what they had still to
+  # do on the module thread is dropped where they post it. Then what nobody ended.
+  discard joinHelpers(r)
+  while true:
+    acquire(reg.lock)
+    let f = reg.finals
+    release(reg.lock)
+    if f == nil:
+      break
+    dropFinal(r, f)
+    f.run(f)
   var g = reg.gates
   while g != nil:
     let nextGate = g.next
+    if g.release != nil:
+      g.release.onDone(g.release.user, false)
+      cFree(g.release)
     var c = g.calls
     while c != nil:
       let nextCall = c.next
@@ -116,7 +365,8 @@ proc endRegistry*(r: pointer) =
         c.call.vtable.release(addr c.call)
       cFree(c)
       c = nextCall
-    if g.state == gsOpen:
+    if g.state != gsReleased:
+      # Also one whose release the stop has cut short.
       g.state = gsClosing
       g.binding.vtable.release(addr g.binding)
     g.state = gsReleased

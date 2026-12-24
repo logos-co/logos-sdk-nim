@@ -173,7 +173,10 @@ type
     endCode: Atomic[int32] ## 0 while the route is live
     # Live-set borrow refcount and RouteSet ownership (End-list items 3 & 6).
     refs: Atomic[int]
-    ownerSet: pointer ## under `regLock`: owning `RouteSet`, or nil
+    ownerSet: pointer ## under `regLock`: owning `RouteSet` or route lease, or nil
+    leased: bool ## under `regLock`: a route lease has it, with a reference of its own
+    busy: Atomic[int]
+      ## operations running, prepared calls not released, and `holdHandle`s
     # A confined kit's handle (G339): its callbacks are tasks for the module thread.
     dispatch: Dispatcher
     closing: bool ## under `stateLock`: release has begun
@@ -231,6 +234,9 @@ type
       ## handler and end frames running, and tasks queued for it; under the
       ## owner's state lock
     dead: bool ## unsubscribed; under the owner's state lock
+    draining: bool
+      ## under the owner's state lock: unsubscribed by `retire`, so what was queued
+      ## for it before still runs
     closing: bool ## under the owner's state lock: an unsubscription is running
     lost: bool
       ## under the owner's state lock: while one ran, a delivery found the queue
@@ -262,6 +268,9 @@ type
     user: pointer
     marked: bool ## the response `_sensitive` marks (G276)
     entries: int ## under `regLock`: `submit` and `cancel` inside the binding
+    handle: RouteHandle
+      ## the handle it was prepared on, which stays allocated and `busy` until its
+      ## release; nil for a Runtime Control call
     ownerSet: pointer ## under `regLock`: owning `RouteSet`, or nil
     dispatch: Dispatcher ## its handle's
     doneTask: TaskNode ## the completion, reserved
@@ -291,6 +300,10 @@ var
   subFrames {.threadvar.}: ptr SubFrame ## the innermost first
   callFrames {.threadvar.}: ptr CallFrame ## completions, the innermost first
   entryFrames {.threadvar.}: ptr CallFrame ## `submit` and `cancel`, the same
+  operations {.threadvar.}: int
+    ## Handle operations between `beginOperation` and `endOperation` on this thread.
+  afterOps {.threadvar.}: ptr TaskNode ## what `afterOperations` keeps, linked
+  afterOpsAt {.threadvar.}: Dispatcher
   bindingEndOf {.threadvar.}: ptr LogosRuntimeControlBinding
     ## The binding whose subscription-end callback runs on this thread.
   keptLock: Lock
@@ -300,6 +313,7 @@ var
   regLock: Lock
   entriesOver: Cond ## with `regLock`: some call's `entries` came to zero
   liveHandles: RawPtrSet
+  goneHandles: RawPtrSet ## released, and still in a route lease's memory
   liveCalls: RawPtrSet
   liveSubs: RawPtrSet
 
@@ -338,6 +352,21 @@ proc insideCallbackOf*(h: RouteHandle): bool =
   ## Whether a handler or end callback of `h` runs on this thread, where `h`
   ## cannot be released (l.1485).
   insideCallback(h)
+
+proc insideAnyCallback*(): bool =
+  ## Whether a handler, an end callback or a completion of this module runs on this
+  ## thread, of whatever handle or call, or a `submit` or `cancel`.
+  if subFrames != nil or callFrames != nil or entryFrames != nil or bindingEndOf != nil:
+    return true
+  for e in activeHandles:
+    if e.h != nil:
+      return true
+  false
+
+proc insideOperation*(): bool =
+  ## Whether a handle operation runs on this thread, below this frame: a blocking
+  ## call that re-entered the module (DECISIONS G337) holds its handle's lock.
+  operations > 0
 
 proc isCurrent(s: ptr SubObj): bool =
   ## Whether the innermost handler on this thread is one of `s`.
@@ -399,6 +428,10 @@ func refused(what: string): InvocationFailure =
       " from a handler or end callback of the same route handle (INTERFACE l.1939, l.1485)",
   )
 
+func releasedByLease(): InvocationFailure =
+  ## [ROUTE-LEASE R5] Refused before dispatch, so a retry is safe (R7).
+  failure(ecNotReady, "the route lease has released this handle")
+
 func refusedInEnd(): InvocationFailure =
   failure(
     ecNotReady,
@@ -426,9 +459,12 @@ proc beginOperation*(h: RouteHandle): Result[void, InvocationFailure] =
     return err(failure(ecInvalidParams, "a null route handle"))
   acquire(regLock)
   let live = liveHandles.contains(h)
+  let gone = not live and goneHandles.contains(h)
   if live:
     discard h.refs.fetchAdd(1, moRelaxed)
   release(regLock)
+  if gone:
+    return err(releasedByLease())
   if not live:
     writeDiagnostic(
       "[logos-sdk] misuse: operation on already-released or unknown RouteHandle"
@@ -442,17 +478,49 @@ proc beginOperation*(h: RouteHandle): Result[void, InvocationFailure] =
   let closed = h.closing
   release(h.stateLock)
   if closed:
+    let leased = h.leased
     release(h.opLock)
     dropHandleRef(h)
+    if leased:
+      return err(releasedByLease())
     writeDiagnostic(
       "[logos-sdk] misuse: operation on already-released or unknown RouteHandle"
     )
     return err(failure(ecInvalidParams, "route handle already released"))
+  discard h.busy.fetchAdd(1, moRelaxed)
+  inc operations
   ok()
 
+proc afterOperations*(d: Dispatcher, t: ptr TaskNode) =
+  ## Posts `t` to `d` when no handle operation is left on this thread, at once if there
+  ## is none: a task that needs a handle's operations must not run inside one of them
+  ## (`insideOperation`).
+  if operations == 0:
+    discard d.post(d.context, t)
+    return
+  t.node.next = nil
+  if afterOps == nil:
+    afterOps = t
+    afterOpsAt = d
+    return
+  var last = addr afterOps.node
+  while last.next != nil:
+    last = last.next
+  last.next = addr t.node
+
 proc endOperation*(h: RouteHandle) =
+  dec operations
+  discard h.busy.fetchSub(1, moRelaxed)
   release(h.opLock)
   dropHandleRef(h)
+  if operations == 0 and afterOps != nil:
+    var t = afterOps
+    afterOps = nil
+    while t != nil:
+      let next = cast[ptr TaskNode](t.node.next)
+      t.node.next = nil
+      discard afterOpsAt.post(afterOpsAt.context, t)
+      t = next
 
 proc raw*(h: RouteHandle): ptr LogosRouteHandle =
   ## The binding's handle. An operation through it bypasses this module's
@@ -673,7 +741,9 @@ proc takesEvents(s: ptr SubObj): bool =
   ## Whether a delivery queued for `s` still runs its handler.
   let l = s.stateLock
   acquire(l[])
-  result = not s.dead and not s.closing and not s.ownerClosing and not s.undecoded
+  result =
+    (not s.dead or s.draining) and not s.closing and not s.ownerClosing and
+    not s.undecoded
   release(l[])
 
 proc finishTask(s: ptr SubObj) =
@@ -1045,6 +1115,49 @@ proc adoptHandle*(h: RouteHandle, owner: pointer): bool =
   h.ownerSet = owner
   true
 
+proc leaseHandle*(h: RouteHandle, owner: pointer): bool =
+  ## [ROUTE-LEASE R5] As `adoptHandle`, for a route lease (`kit/lease`): after its
+  ## `releaseFromSet` the handle's memory stays until `forgetHandle`, and an
+  ## operation on it is refused NOT_READY meanwhile, never made on another handle
+  ## at the same address.
+  if not adoptHandle(h, owner):
+    return false
+  acquire(regLock)
+  h.leased = true
+  discard h.refs.fetchAdd(1, moRelaxed)
+  release(regLock)
+  true
+
+proc forgetHandle*(h: RouteHandle) =
+  ## The end of `leaseHandle`, once: `h` was released, and is not used again.
+  acquire(regLock)
+  discard goneHandles.remove(h)
+  release(regLock)
+  dropHandleRef(h)
+
+proc holdHandle*(h: RouteHandle) =
+  ## Counts a use of a leased handle that has not begun yet, for `isIdle`, and keeps
+  ## the handle's memory. While the handle cannot be released, or its lease keeps it.
+  discard h.refs.fetchAdd(1, moRelaxed)
+  discard h.busy.fetchAdd(1, moRelaxed)
+
+proc unholdHandle*(h: RouteHandle) =
+  discard h.busy.fetchSub(1, moRelaxed)
+  dropHandleRef(h)
+
+proc isIdle*(h: RouteHandle): bool =
+  ## [ROUTE-LEASE R5] Whether releasing `h` now cancels and drops nothing: no
+  ## operation runs, no prepared call is open, and no handler runs or waits.
+  if h.busy.load(moAcquire) > 0:
+    return false
+  acquire(h.stateLock)
+  result = h.pending == 0
+  var s = h.subs
+  while s != nil and result:
+    result = s.frames == 0
+    s = s.next
+  release(h.stateLock)
+
 proc releaseImpl(h: RouteHandle, fromOwner: pointer): Result[void, InvocationFailure] =
   if h.isNil:
     return ok()
@@ -1082,6 +1195,8 @@ proc releaseImpl(h: RouteHandle, fromOwner: pointer): Result[void, InvocationFai
     return err(failure(ecInvalidParams, "route handle is not held by this RouteSet"))
   discard liveHandles.remove(h)
   h.ownerSet = nil
+  if h.leased:
+    discard goneHandles.insert(h)
   release(regLock)
   acquire(h.opLock)
   acquire(h.stateLock)
@@ -1427,6 +1542,16 @@ proc claim(s: ptr SubObj): Result[RouteHandle, InvocationFailure] =
   release(regLock)
   ok(held)
 
+proc endedWithLease(s: ptr SubObj): bool =
+  ## [ROUTE-LEASE R5] Whether `s` ended with a handle that its route lease has
+  ## released: then nothing is left to unsubscribe, and its state goes with the
+  ## handle's memory.
+  acquire(regLock)
+  result = liveSubs.contains(s) and s.kind == okRoute and goneHandles.contains(s.handle)
+  if result:
+    discard liveSubs.remove(s)
+  release(regLock)
+
 proc unclaim(s: ptr SubObj) =
   ## A failed unsubscription: `s` is as it was (INTERFACE l.1428), and may be
   ## unsubscribed again.
@@ -1478,6 +1603,8 @@ proc unsubscribe*(sub: Subscription): Result[void, InvocationFailure] =
   let s = sub.p
   if s.isNil:
     return err(failure(ecInvalidParams, "a null subscription"))
+  if endedWithLease(s):
+    return ok()
   let held = ?claim(s)
   result =
     if s.dispatcherOf.confined:
@@ -1488,6 +1615,46 @@ proc unsubscribe*(sub: Subscription): Result[void, InvocationFailure] =
     unclaim(s)
   if held != nil:
     dropHandleRef(held)
+
+proc retire*(sub: Subscription): Result[void, InvocationFailure] =
+  ## [ROUTE-LEASE R6; DECISIONS G1412] As `unsubscribe`, but what a confined kit had
+  ## already queued for the subscription still runs: a route lease moves a
+  ## subscription to a new handle with it. It ends without an end report. Without a
+  ## dispatcher nothing is queued here, and a running handler is waited for as
+  ## `unsubscribe` waits.
+  let s = sub.p
+  if s.isNil:
+    return err(failure(ecInvalidParams, "a null subscription"))
+  if endedWithLease(s) or not s.dispatcherOf.confined or s.kind != okRoute:
+    return unsubscribe(sub)
+  let h = s.handle
+  let held = ?claim(s)
+  let l = s.stateLock
+  acquire(l[])
+  let ended = s.helperEnded and s.helper != hcFailed
+  release(l[])
+  result = Result[void, InvocationFailure].ok()
+  if not ended:
+    # Not through `beginOperation`: this never runs in a handler of `h`, and the
+    # operations' lock is all it needs.
+    acquire(h.opLock)
+    let st = readStatus(h.route.vtable.unsubscribe(addr h.route, s.id))
+    release(h.opLock)
+    if st.isErr:
+      result = err(toFailure(st.error, "unsubscribe"))
+  if result.isErr:
+    unclaim(s)
+  else:
+    acquire(l[])
+    s.draining = true
+    release(l[])
+    dropSub(s)
+  if held != nil:
+    dropHandleRef(held)
+
+func handleOf*(sub: Subscription): RouteHandle =
+  ## The handle it was made on; nil for a Runtime Control binding's.
+  if sub.p.isNil or sub.p.kind != okRoute: nil else: sub.p.handle
 
 func id*(sub: Subscription): LogosSubscriptionId =
   if sub.p.isNil: 0'u64 else: sub.p.id
@@ -1670,10 +1837,16 @@ proc prepareWith(
     addr callbacks,
     addr c.call,
   )
-  prepared(c, r)
+  result = prepared(c, r)
+  if result.isOk:
+    # [ROUTE-LEASE R5] A lease does not release a handle with an open call.
+    c.handle = h
+    discard h.refs.fetchAdd(1, moRelaxed)
+    discard h.busy.fetchAdd(1, moRelaxed)
 
 proc prepareWith(
-    b: BindingEvents,
+    rc: ptr LogosRuntimeControlBinding,
+    dispatch: Dispatcher,
     bare: string,
     params: openArray[byte],
     complete: CompleteProc,
@@ -1682,15 +1855,13 @@ proc prepareWith(
     timeoutMs: uint64,
     marked: bool,
 ): Result[PreparedCall, InvocationFailure] =
-  if b.isNil:
-    return err(failure(ecInvalidParams, "null binding events"))
-  if insideBindingEnd(b.rc):
+  if insideBindingEnd(rc):
     return err(refusedInEnd())
-  let c = newCall(complete, onDone, user, marked, b.dispatch)
+  let c = newCall(complete, onDone, user, marked, dispatch)
   var options = callOptions(timeoutMs)
   var callbacks = callCallbacks(c)
-  let r = b.rc.vtable.prepareCall(
-    b.rc,
+  let r = rc.vtable.prepareCall(
+    rc,
     cstring(bare),
     paramsOf(params),
     csize_t(params.len),
@@ -1723,6 +1894,34 @@ proc prepareTyped*[R](
   )
 
 proc prepareRc*[R](
+    rc: ptr LogosRuntimeControlBinding,
+    dispatch: Dispatcher,
+    bare: string,
+    params: openArray[byte],
+    T: typedesc[R],
+    onDone: CallDone[R],
+    user: pointer = nil,
+    timeoutMs: uint64 = 0,
+    marked = false,
+): Result[PreparedCall, InvocationFailure] =
+  ## The next one, for the kit's own code that holds no `BindingEvents`.
+  if rc.isNil:
+    return err(failure(ecInvalidParams, "a null Runtime Control binding"))
+  if onDone.isNil:
+    return err(failure(ecInvalidParams, "a null completion handler"))
+  prepareWith(
+    rc,
+    dispatch,
+    bare,
+    params,
+    completeTyped[R],
+    cast[pointer](onDone),
+    user,
+    timeoutMs,
+    marked,
+  )
+
+proc prepareRc*[R](
     b: BindingEvents,
     bare: string,
     params: openArray[byte],
@@ -1740,11 +1939,9 @@ proc prepareRc*[R](
   ## the module's own is handed to the binding. Refused NOT_READY inside the
   ## binding's end callback (l.1480). `submit`, `cancel` and `release` it as a
   ## route's.
-  if onDone.isNil:
-    return err(failure(ecInvalidParams, "a null completion handler"))
-  prepareWith(
-    b, bare, params, completeTyped[R], cast[pointer](onDone), user, timeoutMs, marked
-  )
+  if b.isNil:
+    return err(failure(ecInvalidParams, "null binding events"))
+  prepareRc(b.rc, b.dispatch, bare, params, T, onDone, user, timeoutMs, marked)
 
 func isNil*(c: PreparedCall): bool =
   c.p.isNil
@@ -1856,6 +2053,11 @@ proc releaseCallImpl(
     wait(entriesOver, regLock)
   release(regLock)
   c.p.call.vtable.release(addr c.p.call)
+  let h = c.p.handle
+  if h != nil:
+    c.p.handle = nil
+    discard h.busy.fetchSub(1, moRelaxed)
+    dropHandleRef(h)
   if c.p.dispatch.confined and c.p.queued.load:
     # [DECISIONS G339] Its completion waits on the module thread: it is
     # dropped there, and the call with it.

@@ -19,6 +19,12 @@
 ##   replay the result (R l.3072-3080). A replayed route record has no
 ##   invocation (R l.3080): `renewRoute` it, then `materialize` it.
 ## - `renewRoute` and `closeRoute` act on a route by its identifier.
+## - `newRouteSet(binding)` makes a set over a binding that `connectRemote` gave
+##   (`kit/remote`). Each operation holds the binding only while it runs, so the
+##   binding's release waits for the operation and not for the set: it ends the set's
+##   leases and empties the set, which answers NOT_READY from then on. Its owner still
+##   `close`s it.
+## - A set holds the route leases made over it (`kit/lease`), and closes them first.
 ## - `prepareRc(set, method, request, <Response>, onDone, …)` prepares one
 ##   Runtime Control method's asynchronous call, typed as a route's
 ##   `prepareInvoke` is: the set holds it, and `onDone` runs where a route's
@@ -57,7 +63,7 @@ import results
 import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/base/ptrset
 import ../codegen/consumert
-import ./rcclient
+import ./[rcclient, remote, remotereg]
 
 export consumert, rcclient
 
@@ -74,8 +80,36 @@ type
     handle: RouteHandle ## `hkHandle`
     call: PreparedCall ## `hkCall`
 
+  GuestOps* = object
+    ## What a route set asks of a route lease it holds (`kit/lease`, which this module
+    ## does not know). Never called under a lock.
+    inside*: proc(lease: pointer): bool {.nimcall, gcsafe, raises: [].}
+      ## a callback of one of its handles runs on this thread
+    tells*: proc(lease: pointer): bool {.nimcall, gcsafe, raises: [].}
+      ## its replacement hook or its end callback runs on this thread
+    isOpen*: proc(lease: pointer): bool {.nimcall, gcsafe, raises: [].}
+      ## ending it takes more than this thread
+    close*: proc(lease: pointer) {.nimcall, gcsafe, raises: [].} ## with its set
+    windDown*: proc(lease: pointer, wait: bool): bool {.nimcall, gcsafe, raises: [].}
+      ## with its remote binding (`remotereg.GateUserOps.windDown`)
+    forget*: proc(lease: pointer) {.nimcall, gcsafe, raises: [].} ## the set is gone
+
+  Guest = object
+    ops: ptr GuestOps
+    lease: pointer
+    next: ptr Guest
+
   RouteSetObj = object
     rc: ptr LogosRuntimeControlBinding
+    gate: ptr Gate ## a remote binding's, or nil: the instance's own binding
+    gateUser: GateUser ## `gate`'s record of this set
+    registry: pointer
+      ## the instance's (`kit/remotereg`); without one, made for the first lease
+    ownRegistry: bool
+    guests: ptr Guest ## under `lock`: its leases
+    byBinding: bool ## under `setsLock`: its remote binding's release empties it
+    emptied: bool ## under `setsLock`: and has done so
+    ownerDone: bool ## under `setsLock`: and its owner closed it meanwhile
     lock: Lock ## `held`; never held across a binding call
     given: Cond ## with `lock`: a `release` unlinked its item or gave it back
     closing: bool ## under `setsLock`: `close` began
@@ -102,6 +136,9 @@ type
 func toFailure(f: RcFailure): InvocationFailure =
   failure(f.code, f.message)
 
+func bindingReleased(): InvocationFailure =
+  failure(ecNotReady, "the route set's remote binding is released")
+
 var
   setsLock: Lock
   liveSets: RawPtrSet
@@ -114,7 +151,10 @@ proc usable(s: RouteSet, what: static string): Result[void, InvocationFailure] =
   acquire(setsLock)
   let known = liveSets.contains(s)
   let closing = known and s.closing
+  let byBinding = closing and s.byBinding
   release(setsLock)
+  if byBinding:
+    return err(bindingReleased())
   if closing:
     return err(failure(ecNotReady, "the route set is being closed"))
   if not known:
@@ -136,6 +176,14 @@ proc admit(s: RouteSet): Result[void, InvocationFailure] =
       )
     )
   ok()
+
+template withBinding(s: RouteSet, body: untyped) =
+  ## One operation on the set's binding, which its release waits for.
+  if not beginGate(s.gate):
+    return err(bindingReleased())
+  defer:
+    endGate(s.gate)
+  body
 
 var keyCounter: Atomic[int64]
 
@@ -180,10 +228,53 @@ proc newRouteSet*(
 proc newRouteSet*(services: ModuleServices): Result[RouteSet, InvocationFailure] =
   ## The set of the instance `services` belong to: over its Runtime Control
   ## binding, with its dispatcher (a confined kit's module thread, or none).
-  newRouteSet(services.runtimeControl, services.dispatcher)
+  let s = ?newRouteSet(services.runtimeControl, services.dispatcher)
+  s.registry = services.remoteRegistry
+  ok(s)
 
 proc binding*(s: RouteSet): ptr LogosRuntimeControlBinding =
   s.rc
+
+proc dispatcher*(s: RouteSet): Dispatcher =
+  ## Where the callbacks of what the set makes run (DECISIONS G339).
+  s.dispatch
+
+proc gateOf*(s: RouteSet): ptr Gate =
+  ## For `kit/lease`: the remote binding's, or nil.
+  s.gate
+
+proc registryOf*(s: RouteSet): pointer =
+  ## For `kit/lease`: the registry of the instance the set belongs to. A set that was
+  ## made from a binding alone gets one of its own, unless it has a dispatcher: then
+  ## nothing here knows of the module's stop, and the result is nil.
+  acquire(s.lock)
+  if s.registry == nil and not s.dispatch.confined:
+    s.registry = newRegistry()
+    s.ownRegistry = s.registry != nil
+  result = s.registry
+  release(s.lock)
+
+proc addGuest*(
+    s: RouteSet, ops: ptr GuestOps, lease: pointer
+): Result[void, InvocationFailure] =
+  ## For `kit/lease`: the set holds the lease from now on, and closes it.
+  if s.isNil:
+    return err(failure(ecInvalidParams, "a null route set"))
+  ?s.usable("a route lease")
+  let g = cast[ptr Guest](allocShared0(sizeof(Guest)))
+  g.ops = ops
+  g.lease = lease
+  acquire(s.lock)
+  g.next = s.guests
+  s.guests = g
+  release(s.lock)
+  ok()
+
+proc guestList(s: RouteSet): ptr Guest =
+  ## Leases are only added while the set is open, at the head.
+  acquire(s.lock)
+  result = s.guests
+  release(s.lock)
 
 proc hold(s: RouteSet, x: Held) =
   let n = cast[ptr Held](allocShared0(sizeof(Held)))
@@ -312,6 +403,10 @@ proc insideItem(s: RouteSet): bool =
         insideCallOf(n.call)
     n = n.next
   release(s.lock)
+  var g = s.guestList
+  while g != nil and not result:
+    result = g.ops.inside(g.lease)
+    g = g.next
 
 proc drain(s: RouteSet, first: var Result[void, InvocationFailure]) =
   ## Releases the set's items, calls before handles, until it has none: a handler
@@ -344,39 +439,103 @@ proc drain(s: RouteSet, first: var Result[void, InvocationFailure]) =
       first = r
     s.give(n, released = true)
 
+proc empty(s: RouteSet, initFailed: bool): Result[void, InvocationFailure] =
+  ## Ends everything the set holds: `closing` is set, so nothing but `adopted` adds to
+  ## it. Afterwards it has nothing.
+  result = Result[void, InvocationFailure].ok()
+  var g = s.guestList
+  while g != nil:
+    # First, so that no callback of a lease finds the rest gone.
+    g.ops.close(g.lease)
+    g = g.next
+  s.drain(result)
+  let r = s.events.close(keepRegistration = initFailed)
+  s.events = nil
+  if r.isErr and result.isOk:
+    result = r
+
+proc free(s: RouteSet) =
+  ## The set is in no list any more.
+  var g = s.guests
+  while g != nil:
+    let next = g.next
+    g.ops.forget(g.lease)
+    deallocShared(g)
+    g = next
+  if s.ownRegistry and joinHelpers(s.registry):
+    # On one of its own threads it stays: nothing could join that one.
+    endRegistry(s.registry)
+  deinitCond(s.given)
+  deinitLock(s.lock)
+  deallocShared(s)
+
+proc finish(s: RouteSet, first: var Result[void, InvocationFailure], keep: bool) =
+  ## After `empty`: what a Runtime Control handler added before it returned, and then
+  ## the set itself. `keep` leaves it to its owner's `close`, unless that has come.
+  while true:
+    s.drain(first)
+    acquire(setsLock)
+    let over = s.held == nil
+    var gone = over
+    if over and keep:
+      s.emptied = true
+      gone = s.ownerDone
+    if gone:
+      discard liveSets.remove(s)
+    release(setsLock)
+    if over:
+      if gone:
+        s.free()
+      return
+
 proc close*(s: RouteSet, initFailed = false): Result[void, InvocationFailure] =
-  ## Releases everything the set still holds: prepared calls first (each waits
-  ## for a running completion), then route handles (each waits for its
-  ## handlers), then the Runtime Control subscriptions (each waits for its
-  ## handlers), then what any of those added meanwhile. It waits for a release of
-  ## one of its items on another thread too. In `_MODULE_destroy` (l.1959-1960)
+  ## Releases everything the set still holds: its route leases first (`kit/lease`),
+  ## then prepared calls (each waits for a running completion), then route handles
+  ## (each waits for its handlers), then the Runtime Control subscriptions (each waits
+  ## for its handlers), then what any of those added meanwhile. It waits for a release
+  ## of one of its items on another thread too. In `_MODULE_destroy` (l.1959-1960)
   ## and, with `initFailed`, before `_MODULE_init` returns a failure, when the
   ## binding's end registration is kept (l.1954). Every item is released; the
-  ## first failure is returned. `s` is not used again.
+  ## first failure is returned. `s` is not used again. A set that its remote
+  ## binding's release has emptied has nothing left to release.
   ##
   ## Refused NOT_READY where an item could not be released: from a handler or
   ## end callback of a handle the set holds (l.1485), from the completion, a
   ## `submit` or a `cancel` of a call it holds (l.2043, l.2039), and from a handler
   ## or the end callback of its Runtime Control subscriptions. Nothing is released
-  ## then, and `s` stays usable: `close` it again from outside. NOT_READY too while
-  ## another `close` runs, which this one does not wait for; nothing is left to do
-  ## then.
+  ## then, one diagnostic line says so, and `s` stays usable: `close` it again from
+  ## outside. A lease's replacement hook and its end callback are outside: they may
+  ## close the set. NOT_READY too while another `close` runs, which this one does not
+  ## wait for; nothing is left to do then.
   if s.isNil:
     return ok()
+  proc refusal(what: string): InvocationFailure =
+    writeDiagnostic("[logos-sdk] a route set's close, refused, nothing closed: " & what)
+    failure(ecNotReady, what)
+
   acquire(setsLock)
   if not liveSets.contains(s):
     release(setsLock)
     writeDiagnostic("[logos-sdk] misuse: double close of RouteSet")
     return err(failure(ecInvalidParams, "route set already closed"))
+  if s.byBinding and not s.ownerDone:
+    # [ROUTE-LEASE R11] Its remote binding's release empties it, or has.
+    s.ownerDone = true
+    let emptied = s.emptied
+    if emptied:
+      discard liveSets.remove(s)
+    release(setsLock)
+    if emptied:
+      s.free()
+    return ok()
   if s.closing:
     release(setsLock)
     return err(failure(ecNotReady, "the route set is being closed"))
   if insideBindingEnd(s.rc):
     release(setsLock)
     return err(
-      failure(
-        ecNotReady,
-        "a Runtime Control operation from the binding's subscription-end callback (INTERFACE l.1480)",
+      refusal(
+        "a Runtime Control operation from the binding's subscription-end callback (INTERFACE l.1480)"
       )
     )
   if insideHandlerOf(s.events):
@@ -385,33 +544,100 @@ proc close*(s: RouteSet, initFailed = false): Result[void, InvocationFailure] =
   if s.insideItem:
     release(setsLock)
     return err(
-      failure(
-        ecNotReady,
-        "closing a route set from a callback of a handle or call it holds (INTERFACE l.1485, l.2043)",
+      refusal(
+        "closing a route set from a callback of a handle or call it holds (INTERFACE l.1485, l.2043)"
       )
     )
   s.closing = true
   release(setsLock)
-  var first = Result[void, InvocationFailure].ok()
-  s.drain(first)
-  let r = s.events.close(keepRegistration = initFailed)
-  if r.isErr and first.isOk:
-    first = r
-  while true:
-    s.drain(first) # what a Runtime Control handler added before it returned
-    acquire(setsLock)
-    let over = s.held == nil
-    if over:
-      discard liveSets.remove(s)
-    release(setsLock)
-    if over:
-      break
-  deinitCond(s.given)
-  deinitLock(s.lock)
-  deallocShared(s)
+  if s.gate != nil:
+    removeUser(s.gate, addr s.gateUser)
+  var first = s.empty(initFailed)
+  s.finish(first, keep = false)
   first
 
+# Over a remote binding (ROUTE-LEASE R11) --------------------------------------------------
+
+proc userInside(user: pointer): bool {.nimcall, gcsafe, raises: [].} =
+  let s = cast[RouteSet](user)
+  if insideBindingEnd(s.rc) or (s.events != nil and insideHandlerOf(s.events)) or
+      s.insideItem:
+    return true
+  var g = s.guestList
+  while g != nil and not result:
+    result = g.ops.tells(g.lease)
+    g = g.next
+
+proc userHoldsLeases(user: pointer): bool {.nimcall, gcsafe, raises: [].} =
+  var g = cast[RouteSet](user).guestList
+  while g != nil and not result:
+    result = g.ops.isOpen(g.lease)
+    g = g.next
+
+proc userWindDown(user: pointer, wait: bool): bool {.nimcall, gcsafe, raises: [].} =
+  let s = cast[RouteSet](user)
+  acquire(setsLock)
+  s.closing = true
+  s.byBinding = true
+  release(setsLock)
+  var g = s.guestList
+  while g != nil:
+    if not g.ops.windDown(g.lease, wait):
+      return false
+    g = g.next
+  removeUser(s.gate, addr s.gateUser)
+  var first = s.empty(initFailed = false)
+  s.finish(first, keep = true)
+  true
+
+var gateUserOps =
+  GateUserOps(inside: userInside, holdsLeases: userHoldsLeases, windDown: userWindDown)
+
+proc newRouteSet*(binding: RemoteBinding): Result[RouteSet, InvocationFailure] =
+  ## [ROUTE-LEASE R11] A set over a binding that `connectRemote` gave, whose Runtime
+  ## Control contract must be this SDK's. In a confined module its callbacks run on the
+  ## module's thread.
+  let g = binding.gateOf
+  if g == nil:
+    return err(failure(ecInvalidParams, "an empty remote binding"))
+  if not g.isOpen:
+    return err(bindingReleased())
+  let s = ?newRouteSet(addr g.binding, g.dispatch)
+  s.gate = g
+  s.registry = g.registry
+  s.gateUser = GateUser(ops: addr gateUserOps, user: s)
+  if not addUser(g, addr s.gateUser):
+    s.gate = nil
+    discard s.close()
+    return err(bindingReleased())
+  ok(s)
+
 # Opening routes -------------------------------------------------------------------------
+
+proc materializeRaw*(
+    rc: ptr LogosRuntimeControlBinding,
+    route: string,
+    root: ContractRoot,
+    schema: openArray[byte],
+): Result[LogosRouteHandle, InvocationFailure] =
+  ## For the kit's own code: `materialize_route`, not wrapped yet. It waits for as long
+  ## as a connection takes [SPEC RUNTIME l.741].
+  if schema.len == 0:
+    return err(failure(ecInvalidParams, "an empty schema"))
+  var expected = root
+  var raw = LogosRouteHandle()
+  let r = rc.vtable.materializeRoute(
+    rc,
+    cstring(route),
+    addr expected,
+    cast[ptr UncheckedArray[uint8]](unsafeAddr schema[0]),
+    csize_t(schema.len),
+    addr raw,
+  )
+  readStatus(r).isOkOr:
+    let f = error
+    return err(InvocationFailure(code: f.code, message: f.message, detail: f.detail))
+  ok(raw)
 
 proc materialize*(
     s: RouteSet,
@@ -427,21 +653,9 @@ proc materialize*(
   ## `onRouteEnd` may run before this returns, and also when it then fails
   ## (INTERFACE l.1450, l.1467).
   ?s.admit()
-  if schema.len == 0:
-    return err(failure(ecInvalidParams, "an empty schema"))
-  var expected = root
   var raw = LogosRouteHandle()
-  let r = s.rc.vtable.materializeRoute(
-    s.rc,
-    cstring(route),
-    addr expected,
-    cast[ptr UncheckedArray[uint8]](unsafeAddr schema[0]),
-    csize_t(schema.len),
-    addr raw,
-  )
-  readStatus(r).isOkOr:
-    let f = error
-    return err(InvocationFailure(code: f.code, message: f.message, detail: f.detail))
+  s.withBinding:
+    raw = ?materializeRaw(s.rc, route, root, schema)
   let h = ?wrapRoute(raw, onRouteEnd, user, s.dispatch)
   if not s.adopted(h):
     discard h.release()
@@ -475,10 +689,12 @@ proc openRoute*(
     provider: provider,
     access: access,
   )
-  let resp = call(
-    s.rc, "establish_route", req, LogosNSRuntimeControlEstablishRouteResponse
-  ).valueOr:
-    return err(toFailure(error))
+  var resp: LogosNSRuntimeControlEstablishRouteResponse
+  s.withBinding:
+    resp = call(
+      s.rc, "establish_route", req, LogosNSRuntimeControlEstablishRouteResponse
+    ).valueOr:
+      return err(toFailure(error))
   # [SPEC RUNTIME l.3019-3020] The module-facing response.
   if resp.continuations.len > 0:
     return err(
@@ -518,9 +734,9 @@ proc renewRoute*(
         requestKey,
     route: route,
   )
-  call(s.rc, "renew_route", req, LogosNSRuntimeControlRenewRouteResponse).mapErr(
-    toFailure
-  )
+  s.withBinding:
+    result = call(s.rc, "renew_route", req, LogosNSRuntimeControlRenewRouteResponse)
+      .mapErr(toFailure)
 
 proc closeRoute*(
     s: RouteSet, route: string, reason = Opt.none(string)
@@ -530,9 +746,9 @@ proc closeRoute*(
   ## through the set.
   ?s.admit()
   let req = LogosNSRuntimeControlCloseRouteRequest(route: route, reason: reason)
-  call(s.rc, "close_route", req, LogosNSRuntimeControlCloseRouteResponse).mapErr(
-    toFailure
-  )
+  s.withBinding:
+    result = call(s.rc, "close_route", req, LogosNSRuntimeControlCloseRouteResponse)
+      .mapErr(toFailure)
 
 # Runtime Control calls --------------------------------------------------------------------
 
@@ -557,11 +773,14 @@ proc prepareRc*[Req, R](
   ?s.admit()
   let params = encode(req).valueOr:
     return err(failure(ecInvalidParams, "the request has no encoding: " & error))
-  let c = ?prepareRc(s.events, bare, params, T, onDone, user, timeoutMs, marked)
-  if not s.adopted(c):
-    discard c.release()
+  if not beginGate(gateOf(s)):
+    return err(bindingReleased())
+  let c = prepareRc(s.events, bare, params, T, onDone, user, timeoutMs, marked)
+  endGate(gateOf(s))
+  if c.isOk and not s.adopted(c.unsafeGet):
+    discard c.unsafeGet.release()
     return err(closedMeanwhile())
-  ok(c)
+  c
 
 # Runtime Control subscriptions ------------------------------------------------------------
 
@@ -578,4 +797,7 @@ proc subscribe*[E](
   ## such as `logos.runtime_control.module_state_changed_event`, decoded as `E`.
   ## `unsubscribe` it, or `close` the set.
   ?s.admit()
-  subscribeTyped(s.events, event, T, onEvent, onEnd, onInvalid, user)
+  if not beginGate(gateOf(s)):
+    return err(bindingReleased())
+  result = subscribeTyped(s.events, event, T, onEvent, onEnd, onInvalid, user)
+  endGate(gateOf(s))

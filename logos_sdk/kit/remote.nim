@@ -45,6 +45,16 @@
 ##   instance's own binding, which is borrowed and never released (l.3899).
 ##   Nor does it offer `connect_remote`, which a remote binding refuses
 ##   (l.3873).
+## - **Route sets and leases over it end first** (docs/ROUTE-LEASE.md R11, in
+##   logos-sdk-common). `release` ends every lease of a `RouteSet` made over the
+##   binding (`kit/routes.newRouteSet(binding)`): its route is closed by name, its
+##   handles are released, its subscriptions and then the lease hear the end,
+##   NOT_READY. It empties the set, waits for what still runs, and only then calls the
+##   Runtime's `release`. All of it has happened when it returns.
+## - **On a confined module's thread, release with `releaseAsync`**
+##   (`kit/confinedlease`). `release` cannot wait there: with a lease open, or an
+##   operation of another thread running, it is refused, NOT_READY, changes nothing,
+##   and writes one diagnostic line.
 ## - **A synchronous call a stop leaves running** is failed by the Runtime
 ##   shortly before the instance's stop deadline (DECISIONS G575). So the wait before
 ##   `_MODULE_destroy` never depends on a remote Runtime past it.
@@ -55,14 +65,14 @@
 
 {.push raises: [], gcsafe.}
 
-import std/locks
+import std/[locks, os]
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/cbor/utf8
 import logos_sdk_common/abi/[checks, types]
-import logos_sdk_common/base/entry
+import logos_sdk_common/base/[entry, ptrset]
 import logos_sdk_common/iface/outcome
-import ../codegen/kitrt
+import ../codegen/[consumert, handover, kitrt]
 import ./[rcclient, remotereg]
 
 export results, rcclient
@@ -164,6 +174,29 @@ proc encodeRemoteBindingInput*(input: RemoteBindingInput): Result[seq[byte], str
     entries.add((cbor("admission"), admVal))
   ok(encodeCbor(cborMap(entries)))
 
+const ReleaseWaitMs = 5_000
+  ## [IMPL] The longest `connectRemote` waits for a release that is still finishing.
+
+proc awaitReleases(reg: ptr Registry) =
+  ## [ROUTE-LEASE R11] A binding of this instance whose release is still finishing
+  ## keeps its admission, which a new binding would share for the time it has left. Not
+  ## on a thread that such a release may be waiting for.
+  if onConfinedThread() or insideAnyCallback() or frames != nil:
+    return
+  for _ in 0 ..< ReleaseWaitMs div 2:
+    acquire(reg.lock)
+    var g = reg.gates
+    var closing = false
+    while g != nil and not closing:
+      acquire(g.lock)
+      closing = g.state == gsClosing
+      release(g.lock)
+      g = g.next
+    release(reg.lock)
+    if not closing:
+      return
+    sleep(2)
+
 proc connectRemoteImpl(
     s: ModuleServices,
     endpoint: openArray[byte],
@@ -175,9 +208,12 @@ proc connectRemoteImpl(
     return err(rcFailure(ecModule, "these services were not made by the kit's init"))
   let local = s.runtimeControl
   ?checkBinding(local)
+  awaitReleases(cast[ptr Registry](reg))
   let g = newGate()
   if g == nil:
     return err(rcFailure(ecModule, "out of memory for a remote binding"))
+  g.dispatch = s.dispatcher
+  g.registry = reg
   # [SPEC INTERFACE §5.2; IFC-0501, IFC-0998]
   g.binding.vtable = nil
   g.binding.state = nil
@@ -258,21 +294,16 @@ proc beginOp*(rb: RemoteBinding): Result[ptr LogosRuntimeControlBinding, RcFailu
   let g = rb.gate
   if g == nil:
     return err(rcFailure(ecInvalidParams, "an empty remote binding"))
-  acquire(g.lock)
-  if g.state != gsOpen:
-    release(g.lock)
+  if not beginGate(g):
     return err(refusedReleased())
-  inc g.active
-  release(g.lock)
   ok(addr g.binding)
 
 proc endOp*(rb: RemoteBinding) =
-  let g = rb.gate
-  acquire(g.lock)
-  dec g.active
-  if g.active == 0 and g.state == gsClosing:
-    broadcast(g.idle)
-  release(g.lock)
+  endGate(rb.gate)
+
+proc gateOf*(rb: RemoteBinding): ptr Gate =
+  ## For `kit/routes`: what a route set over the binding goes through.
+  rb.gate
 
 proc callBytes*(
     rb: RemoteBinding, bare: string, params: openArray[byte]
@@ -414,29 +445,190 @@ proc observeSubscriptionEnd*(
 
 # Release -------------------------------------------------------------------------------------
 
-proc release*(rb: RemoteBinding): Result[void, RcFailure] =
-  ## [SPEC INTERFACE l.3891-3898; IFC-0503, IFC-0505 to IFC-0507] Ends the
-  ## binding, once: new operations are refused from now on, the ones running
-  ## are waited for, then the Runtime's `release` runs. Refused from a
-  ## callback of this binding, and after a first release. The binding's
-  ## provider sessions, route handles and logical routes stay (l.3897).
-  let g = rb.gate
-  if g == nil:
-    return err(rcFailure(ecInvalidParams, "an empty remote binding"))
-  if inCallbackOf(g):
-    return err(rcFailure(ecNotReady, "a release from a callback of this binding"))
+proc firstUser(g: ptr Gate): ptr GateUser =
   acquire(g.lock)
-  if g.state != gsOpen:
-    release(g.lock)
-    return err(refusedReleased())
-  g.state = gsClosing
-  while g.active > 0:
-    wait(g.idle, g.lock)
+  result = g.users
   release(g.lock)
+
+proc anyUser(
+    g: ptr Gate, ask: proc(u: ptr GateUser): bool {.nimcall, gcsafe, raises: [].}
+): bool =
+  ## Asks each route set over `g`. They come and go on the threads that use the
+  ## binding, which a release may assume quiet but for the sets' own callbacks.
+  var u = firstUser(g)
+  while u != nil and not result:
+    result = ask(u)
+    u = u.next
+
+proc insideUser(u: ptr GateUser): bool {.nimcall.} =
+  u.ops.inside(u.user)
+
+proc holdsLeases(u: ptr GateUser): bool {.nimcall.} =
+  u.ops.holdsLeases(u.user)
+
+proc close(g: ptr Gate): Result[void, RcFailure] =
+  ## From now on the app's operations are refused.
+  acquire(g.lock)
+  let first = g.state == gsOpen
+  if first:
+    g.state = gsClosing
+  release(g.lock)
+  if first:
+    ok()
+  else:
+    err(refusedReleased())
+
+proc releaseNow(g: ptr Gate) =
+  ## The Runtime's release: everything over the binding has ended, and nothing runs.
   g.binding.vtable.release(addr g.binding)
   acquire(g.lock)
   g.state = gsReleased
   release(g.lock)
+
+proc stepRelease(t: ptr TaskNode, drop: bool) {.nimcall, gcsafe, raises: [].} =
+  ## One step of a release that runs as tasks of the module thread: it goes as far as
+  ## it can, and `pokeGate` posts it again when what it waits for has ended. Dropped
+  ## when the module's stop came first, which releases the binding (`endRegistry`).
+  let r = cast[ptr GateRelease](t)
+  let g = r.gate
+  if g == nil:
+    freeNode(r) # posted once more before its end
+    return
+  acquire(g.lock)
+  r.posted = false
+  release(g.lock)
+  if not drop:
+    while true:
+      let u = firstUser(g)
+      if u == nil:
+        break
+      if not u.ops.windDown(u.user, wait = false):
+        return
+    acquire(g.lock)
+    let idle = g.active == 0
+    release(g.lock)
+    if not idle:
+      return
+    releaseNow(g)
+  let (onDone, user) = (r.onDone, r.user)
+  acquire(g.lock)
+  g.release = nil
+  let again = r.posted
+  r.gate = nil
+  release(g.lock)
+  if not again:
+    freeNode(r)
+  onDone(user, not drop)
+
+proc releaseLater*(
+    rb: RemoteBinding, onDone: GateDone, user: pointer
+): Result[void, RcFailure] =
+  ## [ROUTE-LEASE R11] In a confined module: `release` as tasks of the module thread,
+  ## which holds no thread and may begin in any callback. The app's operations are
+  ## refused at once; `onDone(user, true)` runs on the module thread once the Runtime's
+  ## release has. When the module stops first, `onDone(user, false)` may run on any
+  ## thread. After a failure it does not run. `releaseAsync` (`kit/confinedlease`) is
+  ## this as a future.
+  let g = rb.gate
+  if g == nil:
+    return err(rcFailure(ecInvalidParams, "an empty remote binding"))
+  if not g.dispatch.confined:
+    return err(rcFailure(ecNotReady, "only a confined module releases later"))
+  let r = newNode[GateRelease]()
+  if r == nil:
+    return err(rcFailure(ecModule, "out of memory for a release"))
+  r.gate = g
+  r.onDone = onDone
+  r.user = user
+  r.task.run = stepRelease
+  r.task.duringDestroy = true
+  let closed = close(g)
+  if closed.isErr:
+    freeNode(r)
+    return closed
+  acquire(g.lock)
+  g.release = r
+  release(g.lock)
+  pokeGate(g)
+  ok()
+
+type Awaited = object ## A release on the module thread that another thread waits for.
+  lock: Lock
+  cond: Cond
+  over, done: bool
+
+proc awaited(user: pointer, done: bool) {.nimcall, gcsafe, raises: [].} =
+  let w = cast[ptr Awaited](user)
+  acquire(w.lock)
+  w.over = true
+  w.done = done
+  signal(w.cond)
+  release(w.lock)
+
+proc releaseThere(rb: RemoteBinding): Result[void, RcFailure] =
+  ## The callbacks of what ends run on the module thread, so the release does too.
+  var w: Awaited
+  initLock(w.lock)
+  initCond(w.cond)
+  result = rb.releaseLater(awaited, addr w)
+  if result.isOk:
+    acquire(w.lock)
+    while not w.over:
+      wait(w.cond, w.lock)
+    release(w.lock)
+    if not w.done:
+      result = err(rcFailure(ecNotReady, "the module was destroyed meanwhile"))
+  deinitCond(w.cond)
+  deinitLock(w.lock)
+
+proc release*(rb: RemoteBinding): Result[void, RcFailure] =
+  ## [SPEC INTERFACE l.3891-3898; IFC-0503, IFC-0505 to IFC-0507; ROUTE-LEASE R11]
+  ## Ends the binding, once: new operations are refused from now on; the leases of
+  ## each route set over it end, and their consumer hears it (NOT_READY); each such
+  ## set is emptied, and answers NOT_READY from then on, though its owner still
+  ## `close`s it; the operations running are waited for; then the Runtime's `release`
+  ## runs. Of what the module made without a set, provider sessions, route handles and
+  ## logical routes stay (l.3897).
+  ##
+  ## Refused after a first release, and, with nothing changed, from a callback of this
+  ## binding or of what a route set over it holds. On a confined module's thread it is
+  ## refused too while it would have to wait: use `releaseAsync` there.
+  let g = rb.gate
+  if g == nil:
+    return err(rcFailure(ecInvalidParams, "an empty remote binding"))
+  if inCallbackOf(g) or g.anyUser(insideUser):
+    if firstUser(g) != nil:
+      writeDiagnostic(
+        "[logos-sdk] a remote binding's release from a callback of it: refused, nothing released"
+      )
+    return err(rcFailure(ecNotReady, "a release from a callback of this binding"))
+  if g.dispatch.confined and onConfinedThread():
+    acquire(g.lock)
+    var waits = g.active > 0
+    release(g.lock)
+    if waits or g.anyUser(holdsLeases):
+      writeDiagnostic(
+        "[logos-sdk] a remote binding's release on the module thread would have to wait: refused, nothing released; use releaseAsync"
+      )
+      return err(
+        rcFailure(
+          ecNotReady,
+          "a release on a confined module's thread, while something of the binding runs: use releaseAsync",
+        )
+      )
+  elif g.dispatch.confined and firstUser(g) != nil:
+    return rb.releaseThere()
+  ?close(g)
+  while true:
+    let u = firstUser(g)
+    if u == nil:
+      break
+    discard u.ops.windDown(u.user, wait = true)
+  acquire(g.lock)
+  while g.active > 0:
+    wait(g.idle, g.lock)
+  release(g.lock)
+  releaseNow(g)
   ok()
 
 proc isReleased*(rb: RemoteBinding): bool =
