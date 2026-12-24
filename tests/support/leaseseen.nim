@@ -1,0 +1,148 @@
+## Test support for the route lease: what a lease's callbacks saw, in shared memory, and
+## what a test has them do. For `test_kit_lease*`, over `leasemock`.
+
+{.push raises: [], gcsafe.}
+
+import std/[atomics, locks]
+import logos_sdk/kit/lease
+import logos_sdk/codegen/kitrt
+import logos_sdk/testing/generated/meter_module_calls
+import ./leasemock
+
+export lease, leasemock, meter_module_calls
+
+type Seen* = object
+  lock: Lock
+  values: array[4096, uint64] ## the events, in order
+  n: Atomic[int]
+  replaced*, reopened*, ended*, subEnded*, invalid*: Atomic[int]
+  endCode*, subEndCode*: Atomic[int]
+  oldIndex*, newIndex*: Atomic[int] ## of the last replacement
+  movedFirst*: Atomic[int] ## hooks that found the lease's subscriptions moved
+  inside: Atomic[int] ## handlers running now
+  overlaps*: Atomic[int] ## handlers that ran beside another
+  lease*: RouteLease
+  set*: RouteSet
+  rc*: ptr MockRc
+  inEvent*, inReplaced*, inEnd*, inSubEnd*:
+    proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} ## what the callback does
+  got*: Atomic[int] ## for what a callback found out
+  gate*: Atomic[bool]
+  notes: array[64, array[32, char]] ## what happened, in order
+  noted: int
+
+proc newSeen*(rc: ptr MockRc): ptr Seen =
+  ## Never freed, as the mock.
+  result = cast[ptr Seen](allocShared0(sizeof(Seen)))
+  initLock(result.lock)
+  result.rc = rc
+  result.endCode.store(-1)
+  result.subEndCode.store(-1)
+
+proc note*(s: ptr Seen, what: string) =
+  acquire(s.lock)
+  for i in 0 ..< min(what.len, 31):
+    s.notes[s.noted][i] = what[i]
+  inc s.noted
+  release(s.lock)
+
+proc told*(s: ptr Seen): seq[string] =
+  acquire(s.lock)
+  for i in 0 ..< s.noted:
+    var one = ""
+    for ch in s.notes[i]:
+      if ch == '\0':
+        break
+      one.add ch
+    result.add one
+  release(s.lock)
+
+proc events*(s: ptr Seen): seq[uint64] =
+  acquire(s.lock)
+  for i in 0 ..< s.n.load:
+    result.add s.values[i]
+  release(s.lock)
+
+proc count*(s: ptr Seen): int =
+  s.n.load
+
+proc indexOf*(h: RouteHandle): int =
+  ## The mock's number of a lease's handle.
+  cast[ptr MockHandle](h.raw.state).index
+
+proc seenEvent*(ev: MeterChangedEvent, user: pointer) {.nimcall, gcsafe, raises: [].} =
+  let s = cast[ptr Seen](user)
+  if s.inside.fetchAdd(1) > 0:
+    s.overlaps += 1
+  acquire(s.lock)
+  s.values[s.n.load] = ev.value
+  s.n += 1
+  release(s.lock)
+  if s.inEvent != nil:
+    s.inEvent(s)
+  s.inside -= 1
+
+proc seenReplaced*(
+    old, new: RouteHandle, reopened: bool, user: pointer
+) {.nimcall, gcsafe, raises: [].} =
+  let s = cast[ptr Seen](user)
+  if reopened:
+    s.reopened += 1
+  s.oldIndex.store(old.indexOf)
+  s.newIndex.store(new.indexOf)
+  if s.rc.handles[new.indexOf].addr.subscriptions > 0:
+    s.movedFirst += 1
+  if s.inReplaced != nil:
+    s.inReplaced(s)
+  s.replaced += 1
+
+proc seenEnd*(code: ErrorCode, user: pointer) {.nimcall, gcsafe, raises: [].} =
+  let s = cast[ptr Seen](user)
+  s.endCode.store(ord(code))
+  s.note("lease " & $code)
+  if s.inEnd != nil:
+    s.inEnd(s)
+  s.ended += 1
+
+proc seenSubEnd*(
+    sub: LeaseSubscription, reason: ErrorCode, user: pointer
+) {.nimcall, gcsafe, raises: [].} =
+  let s = cast[ptr Seen](user)
+  s.subEndCode.store(ord(reason))
+  s.note("subscription " & $reason)
+  if s.inSubEnd != nil:
+    s.inSubEnd(s)
+  s.subEnded += 1
+
+proc seenInvalid*(
+    sub: LeaseSubscription, reason: string, user: pointer
+) {.nimcall, gcsafe, raises: [].} =
+  cast[ptr Seen](user).invalid += 1
+
+proc clockOf*(rc: ptr MockRc, both = false): LeaseClock =
+  ## The mock's: its wall clock for both, or two.
+  LeaseClock(wallMs: mockClock, monoMs: (if both: mockMono else: nil), user: rc)
+
+proc leaseOn*(
+    set: RouteSet, rc: ptr MockRc, seen: ptr Seen, key = "", twoClocks = false
+): RouteLease =
+  result = newLease(
+      set,
+      rcSchema().root,
+      Schema,
+      requestKey = key,
+      onReplaced = seenReplaced,
+      onEnd = seenEnd,
+      user = seen,
+      clock = clockOf(rc, twoClocks),
+    )
+    .expect("a lease")
+  seen.lease = result
+  seen.set = set
+
+proc listen*(lease: RouteLease, seen: ptr Seen): LeaseSubscription =
+  lease.subscribe(MeterChangedEvent, seenEvent, seenSubEnd, seenInvalid, seen).expect(
+    "a subscription"
+  )
+
+{.pop.}

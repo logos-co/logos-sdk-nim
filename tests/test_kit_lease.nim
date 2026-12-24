@@ -1,0 +1,1002 @@
+## The route lease of a plain module, `logos_sdk/kit/lease` (logos-sdk-common
+## docs/ROUTE-LEASE.md), over the mock of `support/leasemock`. The rules a whole module
+## shows are rows of `lcn-conform` (`test_conform_lease`); here are the lease's own: its
+## clock, its threads, and what happens between two of its steps.
+
+import std/[atomics, os, sequtils, sets, typedthreads]
+import unittest2
+import logos_sdk/codegen/[consumert, kitrt]
+import ./support/leaseseen
+
+const Renewed = Validity - 5_000 + 1
+  ## after it, less than the floor of five seconds is left
+
+type Rig = object
+  rc: ptr MockRc
+  set: RouteSet
+  seen: ptr Seen
+  lease: RouteLease
+
+proc rig(key = "", validity = Validity): Rig =
+  result.rc = newMock()
+  result.rc.validity.store(validity)
+  result.set = newRouteSet(addr result.rc.binding).expect("a set")
+  result.seen = newSeen(result.rc)
+  result.lease = leaseOn(result.set, result.rc, result.seen, key)
+
+proc done(r: Rig) =
+  ## The set's close, and that nothing was used after its release.
+  check r.set.close().isOk
+  for i in 0 ..< r.rc.made.load:
+    check r.rc.handles[i].releases.load == 1
+    check r.rc.handles[i].lateUses.load == 0
+    check r.rc.handles[i].addr.subscriptions == 0
+  check r.seen.overlaps.load == 0
+
+template soon(cond: untyped): bool =
+  eventually(
+    proc(): bool =
+      {.cast(gcsafe).}:
+        cond
+  )
+
+proc read(l: RouteLease, needsMs = 0'u64): int =
+  ## The number of the handle that served a call; minus the code of a failure.
+  let r = l.invoke(MeterReadRequest(channel: 1), needsMs)
+  if r.isOk:
+    int(r.get.reading.value)
+  else:
+    -ord(r.error.code)
+
+proc replace(r: Rig) =
+  ## One more handle, beside the one there is.
+  let h = r.lease.handle().expect("a handle")
+  check r.lease.handleInstead(h).expect("another handle") != h
+
+const
+  NotAuthorised = -ord(ecNotAuthorised)
+  NotReady = -ord(ecNotReady)
+  Transport = -ord(ecTransport)
+
+suite "route lease: opens and renewals (ROUTE-LEASE R1-R4)":
+  test "one route to a contract with a schema":
+    let r = rig()
+    check newLease(RouteSet(nil), rcSchema().root, Schema).error.code == ecInvalidParams
+    check newLease(r.set, rcSchema().root, []).error.code == ecInvalidParams
+    check RouteLease(nil).handle().error.code == ecInvalidParams
+    check RouteLease(nil).read == -ord(ecInvalidParams)
+    check RouteLease(nil).close().error.code == ecInvalidParams
+    r.done()
+
+  test "opens at its first use, with the request key for that open only":
+    let r = rig("my-key")
+    check r.rc.establishes.load == 0
+    check r.lease.routeId == ""
+    check r.lease.leftMs.isNone and r.lease.expiresAt.isNone
+    check r.lease.read == 0
+    check r.lease.routeId == "route-1"
+    check r.lease.leftMs == Opt.some(Validity)
+    check r.lease.expiresAt == Opt.some(T0 + Validity)
+    check r.rc.keyAt(0) == "my-key"
+    r.rc.revoked[1].store(true)
+    r.rc.handles[0].addr.endHandle(ecNotAuthorised)
+    check r.lease.read == 1
+    check r.rc.keyAt(1).len > 0 and r.rc.keyAt(1) != "my-key"
+    check r.lease.routeId == "route-2"
+    r.done()
+    check r.rc.closes.load == 1 # the ended route has no name to close
+
+  test "renews ahead of the expiry and keeps the handle":
+    let r = rig()
+    check r.lease.read == 0
+    r.rc.advance(Validity - 6_000) # a tenth of the validity is left, and more than 5 s
+    check r.lease.read == 0
+    check r.rc.renews.load == 0
+    r.rc.advance(1)
+    check r.lease.read == 0
+    check r.rc.renews.load == 1
+    check r.rc.materializing.load == 1
+    check r.lease.leftMs == Opt.some(Validity)
+    # A call that needs more than what is left, and one whose need no renewal can meet:
+    # the blocking form then takes the handle for what it has.
+    r.rc.advance(30_000)
+    check r.lease.read(30_001) == 0
+    check r.rc.renews.load == 2
+    check r.lease.read(Validity + 1) == 0
+    check r.rc.renews.load == 3
+    check r.seen.replaced.load == 0
+    r.done()
+    check r.rc.closes.load == 1
+
+  test "without expires_at it never renews":
+    let r = rig(validity = 0)
+    check r.lease.read == 0
+    r.rc.advance(1_000_000_000)
+    check r.lease.read(high(uint64)) == 0
+    check r.lease.leftMs == Opt.some(high(uint64))
+    check r.lease.renewIfDue().isOk
+    check r.rc.renews.load == 0
+    r.done()
+
+  test "a failed renewal keeps the handle, and pauses [G1402]":
+    let r = rig()
+    check r.lease.read == 0
+    r.rc.advance(Renewed)
+    r.rc.renewCode.store(int32(ord(ecTransport)))
+    check r.lease.renewIfDue().error.code == ecTransport
+    check r.lease.read == 0
+    check r.lease.read == 0
+    check r.rc.renews.load == 1
+    # Half of what is left has passed.
+    r.rc.advance(2_500)
+    check r.lease.read == 0
+    check r.rc.renews.load == 2
+    # A call that needs more than what is left has the renewal's failure.
+    r.rc.advance(2_000)
+    check r.lease.read(10_000) == Transport
+    r.rc.renewCode.store(0)
+    r.rc.advance(400)
+    check r.lease.read(10_000) == 0
+    r.done()
+
+  test "a renewal that gains nothing pauses, and a gain ends the pause":
+    let r = rig()
+    check r.lease.read == 0
+    r.rc.advance(Renewed)
+    r.rc.session.store(seUnconfirmed)
+    r.rc.validity.store(4_999) # the same end once more
+    check r.lease.read == 0
+    let first = r.rc.renews.load
+    for _ in 0 ..< 5:
+      check r.lease.read == 0
+    check r.rc.renews.load == first
+    r.rc.session.store(seNone)
+    r.rc.validity.store(Validity)
+    r.rc.advance(2_501)
+    check r.lease.read == 0
+    check r.rc.renews.load == first + 1
+    check r.lease.leftMs == Opt.some(Validity)
+    r.done()
+
+  test "renews on demand, also in the pause [G1411]":
+    let r = rig()
+    check r.lease.renewNow().isOk # the open is its answer
+    check r.rc.establishes.load == 1 and r.rc.renews.load == 0
+    r.rc.advance(1_000)
+    check r.lease.renewNow().isOk
+    check r.rc.renews.load == 1
+    check r.lease.leftMs == Opt.some(Validity)
+    r.rc.renewCode.store(int32(ord(ecTransport)))
+    check r.lease.renewNow().error.code == ecTransport
+    check r.lease.renewNow().error.code == ecTransport
+    check r.rc.renews.load == 3
+    check r.lease.read == 0
+    # It begins no pause: a renewal that comes due soon after is not held back.
+    r.rc.advance(Validity - 7_000)
+    check r.lease.renewNow().error.code == ecTransport
+    r.rc.advance(1_100)
+    r.rc.renewCode.store(0)
+    check r.lease.read == 0
+    check r.rc.renews.load == 5
+    r.done()
+
+  test "renewed on demand, and the new handle cannot be made [G1411]":
+    let r = rig()
+    check r.lease.read == 0
+    r.rc.session.store(seNotContinued)
+    r.rc.materializeCode.store(int32(ord(ecTransport)))
+    r.rc.advance(1_000)
+    # The Runtime renewed the route, and the lease has a handle.
+    check r.lease.renewNow().isOk
+    check r.rc.renews.load == 1 and r.rc.made.load == 1
+    # A use that needs more than that one has left hears why there is no other.
+    check r.lease.handle(Validity).error.code == ecTransport
+    check r.lease.read == 0
+    check r.rc.renews.load == 2 and r.rc.made.load == 1
+    r.rc.materializeCode.store(0)
+    r.done()
+
+  test "after the handle's end the route is renewed first [G1400]":
+    let r = rig()
+    check r.lease.read == 0
+    r.rc.handles[0].addr.endHandle(ecTransport)
+    check r.lease.leftMs.isNone
+    r.rc.advance(1)
+    check r.lease.read == 1
+    check r.rc.renews.load == 1
+    check r.rc.establishes.load == 1 # the route went on
+    check r.seen.replaced.load == 1 and r.seen.reopened.load == 0
+    # Refused NOT_AUTHORISED or NOT_READY: the route is over too.
+    r.rc.revoked[1].store(true)
+    r.rc.handles[1].addr.endHandle(ecNotAuthorised)
+    check r.lease.read == 2
+    check r.rc.establishes.load == 2
+    r.rc.closed[2].store(true)
+    r.rc.handles[2].addr.endHandle(ecNotReady)
+    check r.lease.read == 3
+    check r.rc.establishes.load == 3
+    # Any other failure opens nothing.
+    r.rc.renewCode.store(int32(ord(ecTransport)))
+    r.rc.handles[3].addr.endHandle(ecNotReady)
+    check r.lease.read == Transport
+    check r.rc.establishes.load == 3
+    r.done()
+
+  test "a late renewal that is refused opens a new route":
+    let r = rig()
+    check r.lease.read == 0
+    r.rc.advance(Validity + 1)
+    check r.lease.read == 1
+    check r.rc.renews.load == 1
+    check r.rc.establishes.load == 2
+    check r.seen.reopened.load == 1
+    r.done()
+
+  test "an open that is refused is asked again by the next use":
+    let r = rig()
+    r.rc.establishCode.store(int32(ord(ecNotAuthorised)))
+    check r.lease.read == NotAuthorised
+    r.rc.establishCode.store(0)
+    check r.lease.read == 0
+    check r.rc.establishes.load == 2
+    # A handle that cannot be made: the route stays, and is renewed for one.
+    r.rc.materializeCode.store(int32(ord(ecTransport)))
+    r.rc.handles[0].addr.endHandle(ecTransport)
+    check r.lease.read == Transport
+    r.rc.materializeCode.store(0)
+    check r.lease.read == 1
+    check r.rc.establishes.load == 2
+    r.done()
+
+  test "a new route whose handle cannot be made does not bring back the old route's":
+    let r = rig()
+    let h = r.lease.handle().expect("a handle")
+    # It refused a call, so the refused renewal opens a new route (R4).
+    r.rc.renewCode.store(int32(ord(ecNotReady)))
+    r.rc.materializeCode.store(int32(ord(ecTransport)))
+    check r.lease.handleInstead(h).error.code == ecTransport
+    check r.lease.routeId == "route-2"
+    r.rc.renewCode.store(0)
+    r.rc.materializeCode.store(0)
+    check r.lease.handle().expect("the new route's handle") != h
+    check r.rc.establishes.load == 2
+    r.done()
+
+  test "what a renewal says of the session [SPEC RUNTIME l.3598-3643]":
+    let r = rig()
+    check r.lease.read == 0
+    r.rc.session.store(seContinued)
+    r.rc.advance(Renewed)
+    check r.lease.read == 0
+    check r.lease.leftMs == Opt.some(Validity)
+    check r.rc.made.load == 1
+    r.rc.session.store(seNotContinued)
+    r.rc.advance(Renewed)
+    check r.lease.read == 1 # the renewal gave a descriptor, for one new handle
+    check r.rc.establishes.load == 1
+    # Beside a live handle it may be on the old session, so the end stays. The same
+    # answer once more makes no other handle; the link lives, so it is a success.
+    check r.lease.leftMs == Opt.some(Validity - Renewed)
+    check r.lease.renewNow().isOk
+    check r.lease.read == 1
+    check r.rc.made.load == 2
+    r.rc.session.store(seUnconfirmed)
+    check r.lease.renewNow().isOk
+    check r.lease.read == 1 # nothing is known of a new end
+    check r.lease.leftMs == Opt.some(Validity - Renewed)
+    r.rc.handles[1].addr.endHandle(ecTransport)
+    check r.lease.read == NotReady # no handle to give
+    r.rc.session.store(seNotContinued)
+    check r.lease.read == 2
+    check r.lease.leftMs == Opt.some(Validity)
+    r.done()
+
+# Handles -------------------------------------------------------------------------------
+
+proc noted(
+    outcome: Result[MeterReadResponse, InvocationFailure], user: pointer
+) {.nimcall, gcsafe, raises: [].} =
+  let s = cast[ptr Seen](user)
+  s.got.store(
+    if outcome.isOk:
+      int(outcome.unsafeGet.reading.value) + 1
+    else:
+      -1
+  )
+
+suite "route lease: handles (ROUTE-LEASE R5)":
+  test "a replaced handle stays until its own end":
+    let r = rig()
+    check r.lease.read == 0
+    r.replace()
+    check r.lease.read == 1
+    check r.rc.handles[0].releases.load == 0
+    r.rc.handles[0].addr.endHandle(ecNotReady)
+    check r.lease.read == 1
+    check r.rc.handles[0].releases.load == 1
+    # At most four that have not ended: the oldest goes.
+    for i in 2 .. 8:
+      r.replace()
+      check r.lease.read == i
+    for i in 0 .. 8:
+      check r.rc.handles[i].releases.load == (if i <= 3: 1 else: 0)
+    check LeaseRetiredKept == 4
+    r.done()
+
+  test "a prepared call keeps its handle":
+    let r = rig()
+    r.rc.manual.store(true)
+    let c = r.lease.prepareInvoke(MeterReadRequest(channel: 1), noted, r.seen).expect(
+        "a call"
+      )
+    c.submit()
+    r.replace()
+    check r.lease.read == 1
+    r.rc.handles[0].addr.endHandle(ecNotReady)
+    check r.lease.read == 1
+    check r.rc.handles[0].releases.load == 0
+    r.rc.pending("read").finish()
+    check r.seen.got.load == 1
+    check c.release().isOk
+    check r.lease.read == 1
+    check r.rc.handles[0].releases.load == 1
+    r.done()
+
+  test "the consumer does not release a lease's handle":
+    let r = rig()
+    let h = r.lease.handle().expect("a handle")
+    check h.release().error.code == ecInvalidParams
+    check r.set.release(h).error.code == ecInvalidParams
+    check r.lease.read == 0
+    r.done()
+
+  test "closes its route and its handles once, and nothing works after it":
+    let r = rig()
+    let sub = r.lease.listen(r.seen)
+    check r.lease.read == 0
+    check r.lease.close().isOk
+    check r.rc.closes.load == 1
+    check r.rc.handles[0].releases.load == 1
+    check r.lease.close().isOk
+    check r.lease.isDone
+    check r.lease.read == NotReady
+    check r.lease.handle().error.code == ecNotReady
+    check r.lease.renewNow().error.code == ecNotReady
+    check r.lease.renewIfDue().error.code == ecNotReady
+    check r.lease.leftMs.isNone
+    check r.lease.subscribe(MeterChangedEvent, seenEvent, user = r.seen).error.code ==
+      ecNotReady
+    check sub.unsubscribe().isOk
+    check r.seen.subEnded.load == 0 and r.seen.ended.load == 0
+    check r.rc.closes.load == 1
+    r.done()
+    check r.rc.closes.load == 1
+
+  test "a set closes its leases, and a use after that is refused":
+    let r = rig()
+    let other = leaseOn(r.set, r.rc, newSeen(r.rc))
+    check r.lease.read == 0
+    check other.read == 1
+    r.done()
+    check r.rc.closes.load == 2
+    check r.lease.read == -ord(ecInvalidParams)
+    check r.lease.close().error.code == ecInvalidParams
+    check newLease(r.set, rcSchema().root, Schema).isErr
+
+# Retries -------------------------------------------------------------------------------
+
+suite "route lease: calls once more (ROUTE-LEASE R7)":
+  test "once, on another handle, and only what never reached the provider":
+    let r = rig()
+    check r.lease.read == 0
+    for code in [ecNotAuthorised, ecNotReady]:
+      let n = r.rc.made.load - 1
+      r.rc.handles[n].code.store(int32(ord(code)))
+      check r.lease.read == n + 1
+      check r.rc.handles[n + 1].calls.load == 1
+    let n = r.rc.made.load - 1
+    for code in [ecTransport, ecTimeout, ecModule, ecInvalidParams, ecCancelled]:
+      let before = r.rc.handles[n].calls.load
+      r.rc.handles[n].code.store(int32(ord(code)))
+      check r.lease.read == -ord(code)
+      check r.rc.handles[n].calls.load == before + 1
+      check r.rc.made.load == n + 1
+    r.done()
+
+  test "the second answer stands":
+    let r = rig()
+    r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      if what == "route":
+        for i in 0 ..< rc.made.load:
+          rc.handles[i].code.store(int32(ord(ecNotReady)))
+    check r.lease.read == NotReady
+    check r.rc.made.load == 2
+    check r.rc.handles[0].calls.load == 1 and r.rc.handles[1].calls.load == 1
+    r.rc.hook = nil
+    r.done()
+
+  test "the first failure stands when there is no other handle":
+    let r = rig()
+    check r.lease.read == 0
+    r.rc.handles[0].code.store(int32(ord(ecNotAuthorised)))
+    r.rc.renewCode.store(int32(ord(ecTransport)))
+    check r.lease.read == NotAuthorised
+    check r.rc.handles[0].calls.load == 2
+    r.done()
+
+  test "handleInstead by hand":
+    let r = rig()
+    let h = r.lease.handle().expect("a handle")
+    let other = r.lease.handleInstead(h).expect("another handle")
+    check other != h
+    check r.rc.renews.load == 1 and r.rc.establishes.load == 1
+    # The lease has replaced `h` already: no renewal more.
+    check r.lease.handleInstead(h).expect("the current one") == other
+    check r.rc.renews.load == 1
+    r.done()
+
+# Subscriptions ----------------------------------------------------------------------------
+
+type Work = object
+  r: Rig
+  lease: RouteLease
+  stop: ptr Atomic[bool]
+  bad: ptr Atomic[int]
+  served: ptr Atomic[int]
+
+proc publishRest(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    for v in 2'u64 .. 2_001:
+      w.r.rc.publish(v)
+      w.r.rc.sent += 1
+
+var slowSub: LeaseSubscription
+
+proc different(s: ptr Seen): int =
+  s.events.toHashSet.len
+
+proc publishOne(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    w.r.rc.handles[0].addr.deliver(1)
+
+proc closeOne(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    discard w.lease.close()
+
+suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
+  test "stays on its handle across a renewal, and moves before the hook":
+    let r = rig()
+    let sub = r.lease.listen(r.seen)
+    r.rc.advance(Renewed)
+    check r.lease.renewIfDue().isOk
+    check r.rc.handles[0].addr.subscriptions == 1
+    r.replace()
+    check r.rc.made.load == 2
+    check r.seen.replaced.load == 1 and r.seen.movedFirst.load == 1
+    check r.seen.oldIndex.load == 0 and r.seen.newIndex.load == 1
+    check r.rc.handles[0].addr.subscriptions == 0
+    check r.rc.handles[1].addr.subscriptions == 1
+    r.rc.handles[1].addr.deliver(7)
+    check r.seen.events == @[7'u64]
+    # A handle's end is not the subscription's.
+    r.rc.handles[1].addr.endHandle(ecTransport)
+    check r.seen.subEnded.load == 0
+    r.rc.advance(1)
+    check r.lease.renewIfDue().isOk
+    r.rc.last.deliver(8)
+    check r.seen.events == @[7'u64, 8]
+    check sub.unsubscribe().isOk
+    check r.rc.last.subscriptions == 0
+    check sub.unsubscribe().isErr
+    r.done()
+
+  test "ends by its own end, once":
+    let r = rig()
+    let sub = r.lease.listen(r.seen)
+    r.rc.last.endSubscriptions(ecNotAuthorised)
+    check r.seen.subEnded.load == 1
+    check r.seen.subEndCode.load == ord(ecNotAuthorised)
+    r.replace()
+    check r.rc.last.subscriptions == 0
+    check r.seen.subEnded.load == 1
+    check sub.unsubscribe().isOk
+    r.done()
+
+  test "a resubscription that is refused is tried again, unless for good":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    proc refuseWith(r: Rig, code: ErrorCode) =
+      r.rc.hookUser = cast[pointer](ord(code))
+      r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+        if what == "materialize":
+          rc.handles[rc.made.load].subscribeCode.store(int32(cast[int](rc.hookUser)))
+
+    r.refuseWith(ecNotReady)
+    r.replace()
+    check r.seen.subEnded.load == 0
+    r.rc.handles[0].addr.deliver(1) # the old part goes on
+    check r.seen.events == @[1'u64]
+    r.rc.hook = nil
+    r.replace()
+    check r.rc.handles[0].addr.subscriptions == 0
+    r.rc.handles[2].addr.deliver(2)
+    check r.seen.events == @[1'u64, 2]
+    r.refuseWith(ecMethodNotFound)
+    r.replace()
+    check soon(r.seen.subEnded.load == 1)
+    check r.seen.subEndCode.load == ord(ecMethodNotFound)
+    r.rc.hook = nil
+    r.done()
+
+  test "an unsubscribe inside its own handler is the last of it":
+    let r = rig()
+    var sub {.global.}: LeaseSubscription
+    {.cast(gcsafe).}:
+      sub = r.lease.listen(r.seen)
+    r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        s.got.store(if sub.unsubscribe().isOk: 1 else: -1)
+    r.rc.last.deliver(1)
+    check r.seen.got.load == 1
+    r.rc.last.deliver(2)
+    check r.seen.events == @[1'u64]
+    r.done()
+
+  test "what waits for a handler moves with it: each event once, in order [G1412]":
+    let r = rig()
+    let sub = r.lease.listen(r.seen)
+    r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      s.got.store(1)
+      discard eventually(
+        proc(): bool =
+          s.gate.load
+      )
+    var t: Thread[Work]
+    createThread(t, publishOne, Work(r: r))
+    check soon(r.seen.got.load == 1)
+    r.rc.handles[0].addr.deliver(2)
+    r.rc.handles[0].addr.deliver(3)
+    r.replace() # returns, with the handler still in 1
+    check r.seen.count == 1
+    check soon(r.rc.handles[1].addr.subscriptions == 1)
+    r.rc.handles[1].addr.deliver(4)
+    r.replace()
+    check soon(r.rc.handles[2].addr.subscriptions == 1)
+    r.rc.handles[2].addr.deliver(5)
+    r.seen.gate.store(true)
+    joinThread(t)
+    check soon(r.seen.count == 5)
+    check r.seen.events == @[1'u64, 2, 3, 4, 5]
+    check sub.unsubscribe().isOk
+    r.done()
+
+  test "an end that waits is told once, after the events, whichever part it came to":
+    for own in [true, false]:
+      let r = rig()
+      discard r.lease.listen(r.seen)
+      r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+        s.got.store(1)
+        discard eventually(
+          proc(): bool =
+            s.gate.load
+        )
+      r.seen.inSubEnd = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+        s.endCode.store(s.count)
+      var t: Thread[Work]
+      createThread(t, publishOne, Work(r: r))
+      check soon(r.seen.got.load == 1)
+      r.rc.handles[0].addr.deliver(2)
+      if own:
+        r.rc.handles[0].addr.endSubscriptions(ecNotAuthorised)
+      r.replace()
+      if not own:
+        check soon(r.rc.handles[1].addr.subscriptions == 1)
+        r.rc.handles[1].addr.endSubscriptions(ecNotAuthorised)
+      check r.seen.subEnded.load == 0
+      r.seen.gate.store(true)
+      joinThread(t)
+      check soon(r.seen.subEnded.load == 1)
+      check r.seen.endCode.load == 2 # events heard before it
+      r.replace()
+      check r.seen.subEnded.load == 1
+      check r.rc.last.subscriptions == 0
+      r.done()
+
+  test "a slow handler holds the sender back past a bound, and loses nothing [IMPL]":
+    # What a handler does while a sender waits: nothing, a close, an unsubscribe, or a
+    # call, which moves the subscription.
+    for what in 0 .. 3:
+      let r = rig()
+      {.cast(gcsafe).}:
+        slowSub = r.lease.listen(r.seen)
+      r.seen.endCode.store(what)
+      r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+        s.got += 1
+        if s.got.load > 1:
+          return
+        discard eventually(
+          proc(): bool =
+            s.gate.load
+        )
+        case s.endCode.load
+        of 1:
+          discard s.lease.close()
+        of 2:
+          {.cast(gcsafe).}:
+            discard slowSub.unsubscribe()
+        of 3:
+          s.invalid.store(1 + ord(s.lease.invoke(MeterReadRequest(channel: 1)).isOk))
+        else:
+          discard
+      var t, more: Thread[Work]
+      createThread(t, publishOne, Work(r: r))
+      check soon(r.seen.got.load == 1)
+      # Its events now come from another handle's thread, which the handler does not hold.
+      r.replace()
+      check soon(r.rc.handles[1].addr.subscriptions == 1)
+      createThread(more, publishRest, Work(r: r))
+      check soon(r.rc.sent.load == LeaseEventsKept)
+      sleep(20)
+      check r.rc.sent.load == LeaseEventsKept # and waits with the next one
+      r.seen.gate.store(true)
+      joinThread(t)
+      joinThread(more)
+      if what == 0:
+        check soon(r.seen.count == 2_001)
+        var inOrder = true
+        for i, v in r.seen.events:
+          inOrder = inOrder and v == uint64(i + 1)
+        check inOrder
+      elif what == 3:
+        # Both parts bring the events of the time in between.
+        check soon(r.seen.different == 2_001)
+        check r.seen.invalid.load == 2
+      else:
+        check r.seen.count == 1
+      r.done()
+
+  test "a sender that is held back goes on at a move or a close, with the handler still running":
+    for closes in [false, true]:
+      let r = rig()
+      discard r.lease.listen(r.seen)
+      r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+        s.got += 1
+        if s.got.load == 1:
+          discard eventually(
+            proc(): bool =
+              s.gate.load
+          )
+      var t, more, closer: Thread[Work]
+      createThread(t, publishOne, Work(r: r))
+      check soon(r.seen.got.load == 1)
+      r.replace()
+      check soon(r.rc.handles[1].addr.subscriptions == 1)
+      createThread(more, publishRest, Work(r: r))
+      check soon(r.rc.sent.load == LeaseEventsKept)
+      sleep(20)
+      # Whoever ends its part waits for the sender, and the handler may wait for that one.
+      if closes:
+        createThread(closer, closeOne, Work(lease: r.lease))
+        check soon(r.rc.handles[1].releases.load == 1)
+      else:
+        r.replace()
+        check soon(r.rc.handles[1].addr.subscriptions == 0)
+      check not r.seen.gate.load
+      r.seen.gate.store(true)
+      joinThread(t)
+      joinThread(more)
+      if closes:
+        joinThread(closer)
+        check r.seen.count == 1
+      else:
+        # Both parts bring the events of the time in between.
+        check soon(r.seen.different == 2_001)
+      r.done()
+
+# Callbacks -----------------------------------------------------------------------------
+
+suite "route lease: callbacks (ROUTE-LEASE R6, R12)":
+  test "the hook uses the lease, renews nothing, and runs outside its lock":
+    let r = rig()
+    check r.lease.read == 0
+    r.seen.inReplaced = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      # Elsewhere this deadline asks for a renewal.
+      let a = s.lease.invoke(MeterReadRequest(channel: 1), 2 * Validity)
+      if a.isOk:
+        s.got.store(int(a.unsafeGet.reading.value) + 1)
+      # Another thread uses the lease meanwhile.
+      var t: Thread[ptr Seen]
+      proc other(s: ptr Seen) {.thread.} =
+        kitEnter()
+        if s.lease.routeId == "route-1" and s.lease.leftMs.isSome:
+          s.gate.store(true)
+
+      try:
+        createThread(t, other, s)
+        joinThread(t)
+      except ResourceExhaustedError:
+        discard
+    r.rc.advance(1_000) # so that a renewal gains, and no pause holds the next one back
+    r.replace()
+    check r.seen.got.load == 2
+    check r.seen.gate.load
+    check r.rc.renews.load == 1
+    check r.seen.replaced.load == 1
+    r.done()
+
+  test "the hook may close the lease, and its set":
+    for whole in [false, true]:
+      let r = rig()
+      check r.lease.read == 0
+      r.seen.gate.store(whole)
+      r.seen.inReplaced = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+        let c =
+          if s.gate.load:
+            s.set.close()
+          else:
+            s.lease.close()
+        s.got.store(if c.isOk: 1 else: -1)
+      discard r.lease.handleInstead(r.lease.handle().expect("a handle"))
+      check r.seen.got.load == 1
+      check r.seen.replaced.load == 1
+      if whole:
+        for i in 0 ..< r.rc.made.load:
+          check r.rc.handles[i].releases.load == 1
+      else:
+        r.done()
+      check r.rc.closes.load == 1
+
+  test "an event handler may close the lease":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      s.got.store(if s.lease.close().isOk: 1 else: -1)
+    r.rc.last.deliver(1)
+    check r.seen.got.load == 1
+    r.rc.last.deliver(2)
+    check r.seen.events == @[1'u64]
+    check soon(r.rc.handles[0].releases.load == 1)
+    r.done()
+    check r.rc.closes.load == 1
+
+# Threads --------------------------------------------------------------------------------
+
+proc caller(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    while not w.stop[].load:
+      let r = w.lease.invoke(MeterReadRequest(channel: 1))
+      if r.isErr:
+        w.bad[] += 1
+      else:
+        w.served[] += 1
+
+proc publisher(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    for v in 1'u64 .. 1_000:
+      w.r.rc.publish(v)
+      if v mod 20 == 0:
+        sleep(1)
+    w.stop[].store(true)
+
+proc oneCall(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    let r = w.lease.invoke(MeterReadRequest(channel: 1))
+    if r.isOk:
+      w.served[] += 1
+    else:
+      w.bad[] += 1
+
+suite "route lease: threads (ROUTE-LEASE R8) [G348]":
+  test "one renewal serves every use that waits for it":
+    let r = rig()
+    check r.lease.read == 0
+    r.rc.advance(Validity + 1) # nothing but a new route helps
+    r.seen.gate.store(false)
+    r.rc.hookUser = r.seen
+    r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      if what == "establish_route":
+        let s = cast[ptr Seen](rc.hookUser)
+        for _ in 0 ..< 2_000:
+          if s.gate.load:
+            break
+          sleep(2)
+    var stop: Atomic[bool]
+    var bad, served: Atomic[int]
+    var ts: array[6, Thread[Work]]
+    let w =
+      Work(r: r, lease: r.lease, stop: addr stop, bad: addr bad, served: addr served)
+    for t in ts.mitems:
+      createThread(t, oneCall, w)
+    sleep(50)
+    check served.load == 0
+    r.seen.gate.store(true)
+    for t in ts.mitems:
+      joinThread(t)
+    check bad.load == 0 and served.load == 6
+    check r.rc.establishes.load == 2
+    check r.rc.made.load == 2
+    r.rc.hook = nil
+    r.done()
+
+  test "calls, events and moves on many threads lose no call and no order":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    var stop: Atomic[bool]
+    var bad, served: Atomic[int]
+    let w =
+      Work(r: r, lease: r.lease, stop: addr stop, bad: addr bad, served: addr served)
+    var callers: array[4, Thread[Work]]
+    var events: Thread[Work]
+    for t in callers.mitems:
+      createThread(t, caller, w)
+    createThread(events, publisher, w)
+    var moves = 0
+    while not stop.load:
+      let h = r.lease.handle().expect("a handle")
+      discard r.lease.handleInstead(h).expect("another handle")
+      inc moves
+      sleep(2)
+    for t in callers.mitems:
+      joinThread(t)
+    joinThread(events)
+    check bad.load == 0 and served.load > 0 and moves > 5
+    check r.seen.replaced.load == r.rc.made.load - 1
+    check r.rc.establishes.load == 1
+    # Each event came, and first in its order. One may come twice at a move.
+    var next = 1'u64
+    for v in r.seen.events:
+      check v <= next
+      if v == next:
+        inc next
+    check next == 1_001
+    r.done()
+
+  test "a refused call joins a renewal that a handler began, and may still open":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    r.rc.hookUser = r.seen
+    r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      let s = cast[ptr Seen](rc.hookUser)
+      if what == "renew_route":
+        s.gate.store(true)
+        sleep(100) # until the other call waits for it
+      elif what == "route":
+        # The other call has its handle before the renewal begins, and is refused
+        # while that runs.
+        s.invalid.store(1)
+        discard eventually(
+          proc(): bool =
+            s.gate.load
+        )
+        rc.handles[0].code.store(int32(ord(ecNotReady)))
+    r.rc.renewCode.store(int32(ord(ecNotReady)))
+    r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      let a = s.lease.invoke(MeterReadRequest(channel: 1))
+      s.got.store(
+        if a.isOk:
+          1
+        else:
+          -ord(a.unsafeError.code)
+      )
+    var stop: Atomic[bool]
+    var bad, served: Atomic[int]
+    var t: Thread[Work]
+    createThread(
+      t,
+      oneCall,
+      Work(r: r, lease: r.lease, stop: addr stop, bad: addr bad, served: addr served),
+    )
+    check soon(r.seen.invalid.load == 1)
+    r.rc.handles[0].addr.deliver(1)
+    joinThread(t)
+    check bad.load == 0 and served.load == 1
+    check r.seen.got.load == 1 # the handler's call has the new route too
+    check r.rc.renews.load == 1
+    check r.rc.establishes.load == 2
+    r.rc.hook = nil
+    r.done()
+
+  test "a close while other threads use it":
+    for _ in 0 ..< 10:
+      let r = rig()
+      discard r.lease.listen(r.seen)
+      r.rc.session.store(seNotContinued)
+      var stop: Atomic[bool]
+      var bad, served: Atomic[int]
+      let w =
+        Work(r: r, lease: r.lease, stop: addr stop, bad: addr bad, served: addr served)
+      var ts: array[4, Thread[Work]]
+      for t in ts.mitems:
+        createThread(t, caller, w)
+      sleep(2)
+      r.rc.advance(Renewed)
+      check r.lease.close().isOk
+      sleep(2)
+      stop.store(true)
+      for t in ts.mitems:
+        joinThread(t)
+      r.done()
+      check r.rc.closes.load <= 1
+
+  test "a close answers the uses that wait before it releases anything":
+    let r = rig()
+    check r.lease.read == 0
+    r.rc.hookUser = r.seen
+    r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      let s = cast[ptr Seen](rc.hookUser)
+      if what == "renew_route":
+        s.got.store(1)
+        # Longer than any wait below: a renewal that settles wakes the uses too.
+        while not s.gate.load:
+          sleep(1)
+      elif what == "route release" and s.got.load == 1:
+        let served = eventually(
+          proc(): bool =
+            s.invalid.load == 1
+        )
+        s.got.store(if served: 2 else: 3)
+    r.rc.advance(Renewed)
+    var stop: Atomic[bool]
+    var bad, served: Atomic[int]
+    var t, u: Thread[Work]
+    let w =
+      Work(r: r, lease: r.lease, stop: addr stop, bad: addr bad, served: addr served)
+    createThread(t, oneCall, w)
+    check soon(r.seen.got.load == 1)
+    var waiting = w
+    waiting.bad = addr r.seen.invalid
+    createThread(u, oneCall, waiting)
+    sleep(20)
+    check r.lease.close().isOk
+    check r.seen.got.load == 2
+    r.seen.gate.store(true)
+    joinThread(t)
+    joinThread(u)
+    r.rc.hook = nil
+    r.done()
+
+  test "a close while it opens closes the new route too":
+    let r = rig()
+    r.rc.hookUser = r.seen
+    r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      if what == "establish_route":
+        let s = cast[ptr Seen](rc.hookUser)
+        s.got.store(1)
+        for _ in 0 ..< 2_000:
+          if s.gate.load:
+            break
+          sleep(2)
+    var stop: Atomic[bool]
+    var bad, served: Atomic[int]
+    var t: Thread[Work]
+    createThread(
+      t,
+      oneCall,
+      Work(r: r, lease: r.lease, stop: addr stop, bad: addr bad, served: addr served),
+    )
+    check soon(r.seen.got.load == 1)
+    # One that waits for that open is not held by it past the close.
+    var waited: Atomic[int]
+    var u: Thread[Work]
+    createThread(
+      u,
+      oneCall,
+      Work(r: r, lease: r.lease, stop: addr stop, bad: addr waited, served: addr served),
+    )
+    sleep(20)
+    check waited.load == 0
+    check r.lease.close().isOk
+    check soon(waited.load == 1)
+    check bad.load == 0
+    r.seen.gate.store(true)
+    joinThread(t)
+    joinThread(u)
+    check bad.load == 1
+    check r.rc.closes.load == 1
+    r.done()
