@@ -29,7 +29,7 @@
 `logos-sdk-nim` (package `logos_sdk`) lets a module author write a Logos module in Nim. A module is a shared library that exports the module lifecycle symbols of INTERFACE §2.6; the SDK generates those exports and the code behind them from the module's CDDL contract. It has three parts:
 
 - **The module kit** (`logos_sdk/kit`, `logos_sdk/confined`): the runtime behind the exported C entries (init, dispatch, response ownership, failures, configuration, publishing, destroy), in two modes: *plain*, where entries run on the caller's thread, and *confined*, where the instance lives on one module thread with a chronos dispatcher.
-- **Consumer helpers:** `RouteSet` for opening and renewing routes, a typed Runtime Control client, `connectRemote`, and typed `invoke` / `prepareInvoke` / `subscribe` calls generated per contract.
+- **Consumer helpers:** `RouteSet` for opening and renewing routes, route leases that keep one usable, a typed Runtime Control client, `connectRemote`, and typed `invoke` / `prepareInvoke` / `subscribe` calls generated per contract.
 - **`lcn-gen`:** the generator. It writes the kit, Nim types and deterministic-CBOR codecs, and typed call helpers; for the language-neutral commands (headers, descriptions, export lists, the callback lint) it delegates to `logos-sdk-common`.
 
 ### What It Is Not
@@ -37,7 +37,6 @@
 - **Not the language-neutral base.** Deterministic CBOR, BLAKE3, cdCDDLe, commitments, the hash profile, INTERFACE acceptance, the C mapping, `lcn-common`, `spectrace` and the Nix and lint tooling are `logos-sdk-common`'s.
 - **Not a Runtime.** The Runtime, Loader and Module Host are `logos-core-nim`'s. Core's own Capability Authority, Loader, Orchestrator and Package Manager are modules built with this kit.
 - **Not chronos-bound by default.** A plain kit imports `logos_sdk/kit` alone and stays chronos-free; only confined kits pull in chronos.
-- **No route lease yet.** `logos-sdk-common`'s `docs/ROUTE-LEASE.md` lists the Nim kit as "none yet".
 - **`kitbuild` is for test suites only** and never builds a release library.
 
 ### Position Relative to `logos-sdk-common` and the Core
@@ -99,7 +98,7 @@ All section headings below exist at `513c8faa`.
 | Specification | Sections | Implementation |
 |---|---|---|
 | **INTERFACE** | §1.1, §1.4.1 sensitive payloads, §2.1–§2.5 C mapping, §2.6 lifecycle symbols, §2.7 / §2.7.1 / §2.7.2 memory, §2.8 concurrency, §2.9.1–§2.9.3 async, §3 (via `lcn-gen cddl`), §4.3–§4.5.1, §5.1–§5.2, App A.1, A.3–A.5 | `codegen/kitgen.nim`, `kitrt.nim`, `confinedrt.nim`, `callrt.nim`, `invokert.nim`, `consumert.nim`, `nimgen.nim`, `callsgen.nim`, `common_mirrors.nim` |
-| **RUNTIME** | §2.2, §2.3 direct static binding, §7.3 events, §9.2–§9.3 Runtime Control, §13 / §13.3 static registration | `kit/routes.nim`, `kit/rcclient.nim`, `kit/remote.nim`, `<module>StaticSymbols()` in every kit |
+| **RUNTIME** | §2.2, §2.3 direct static binding, §7.3 events, §9.2–§9.3 Runtime Control, §13 / §13.3 static registration | `kit/routes.nim`, `kit/rcclient.nim`, `kit/remote.nim`, `kit/lease.nim`, `<module>StaticSymbols()` in every kit |
 | **CONFIG** | §2 schema, §6 startup delivery, §8 live reconfiguration, §9 types | `--configuration` / `--live-reconfiguration` in `kitgen.nim`; `kitrt.nim` checks the configuration input and calls `applyConfiguration` |
 | **COMMITMENT** | §9.1 contract extension | `--extends` |
 | **LOADER** | §3 realization descriptors | the static symbol table |
@@ -124,10 +123,12 @@ Conformance claims (`conformance/claims/`): 127 INTERFACE units, 7 CONFIG units 
 | `logos_sdk/codegen/confinedrt.nim`, `confinedcalls.nim`, `handover.nim` | Confined mode: module thread, publisher thread, job handoff, post gate, async provider API, `invokeAsync`, C-memory nodes crossing threads. |
 | `logos_sdk/codegen/callrt.nim`, `invokert.nim`, `consumert.nim` | Typed `_CALL_` support and `CallArena`; the consumer's `routeCall`; wrapped route handles with `subscribe`, `prepareInvoke` and end reports. |
 | `logos_sdk/codegen/common_mirrors.nim` | Generated C-layout mirrors of `logos_types.h`. |
-| `logos_sdk/kit/routes.nim`, `rcclient.nim`, `remote.nim`, `remotereg.nim` | `RouteSet`; typed Runtime Control calls; `connectRemote` and its per-instance registry. |
+| `logos_sdk/kit/routes.nim`, `rcclient.nim`, `remote.nim`, `remotereg.nim` | `RouteSet`; typed Runtime Control calls; `connectRemote` and its per-instance registry, which also starts and ends the leases' helper threads. |
+| `logos_sdk/kit/leaseterm.nim` | A route lease's decisions as plain values, without I/O: what is left on two clocks, when a renewal is due, the pause, what an answer means. |
+| `logos_sdk/kit/lease.nim`, `confinedlease.nim` | `RouteLease` for every kit, without chronos; the futures of a confined module over it. |
 | `logos_sdk/contracts/generated/` | Committed `lcn_NS_storage_fetch_{types,calls}.nim` and `_calls.h`. |
 | `logos_sdk/testing/` | `kitbuild` (builds kits as shared libraries for suites), `kitdirs`, `fixturegen` (shared with core), the `lcn.storage_fetch` harness, fixture implementations and their committed generated kits. |
-| `tests/` | 17 suites, extra kit implementations with their CDDL and C harnesses, committed outputs, support code. |
+| `tests/` | 22 suites, extra kit implementations with their CDDL and C harnesses, committed outputs, support code. |
 | `tools/` | `regen_sdk.nim`, `check_installs.nim`, `lint/layers.toml`, `sanitizer/reports.sh`, `ci/windows.ps1`. |
 | `nix/sdk.nix` | The flake body. |
 | `conformance/` | spectrace claims, extracts and inspection items. |
@@ -154,7 +155,7 @@ Systems: `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`.
 |---|---|
 | `packages` | `nim`, `nph`, `spectrace`, `lcn-common`, `lcn-conform`, `lcn-gen` (`nim c -d:release lcn_gen.nim`); Android SDK and suite bundles where Android exists. |
 | `apps` | `lcn-gen`, plus common's `update-nimble-deps`, `spectrace`, `lcn-common`, `lcn-conform`, `bump`, `overrides`; `test-android`, `test-ios`. |
-| `checks` | Per suite and variant `<suite>-{orc,refc,orc-release}` and on Linux `-asan`, `-tsan`, `-msan` (MSan skips four dlopen suites on aarch64); the lints `nph`, `lint-ctor-try`, `lint-first-write`, `lint-callbacks`, `lint-packaging`, `lint-layers`, `lint-xpkg`; `no-test-hooks`, `spec-ledger`, `spec-owners`, `spec-gate`; `affected-suites`, `mobile-list`, `mobile-paths`. |
+| `checks` | Per suite and variant `<suite>-{orc,refc,orc-release}` and on Linux `-asan`, `-tsan`, `-msan` (MSan skips five dlopen suites on aarch64); the lints `nph`, `lint-ctor-try`, `lint-first-write`, `lint-callbacks`, `lint-packaging`, `lint-layers`, `lint-xpkg`; `no-test-hooks`, `spec-ledger`, `spec-owners`, `spec-gate`; `affected-suites`, `mobile-list`, `mobile-paths`. |
 | `lib` | Common's `lib`, with `forSystem` extended by `lcnGen`. There is no dedicated module-builder function: module flakes combine `lib.forSystem` and `packages.lcn-gen` themselves. |
 | `legacyPackages`, `devShells`, `formatter`, `overlays` | CI shards from common's `ciLayout`; a development shell; nph; the Nim overlay. |
 
@@ -282,6 +283,7 @@ sequenceDiagram
 - **Dispatch** validates the request before the handler and checks the response before it leaves; an unknown method answers `METHOD_NOT_FOUND`.
 - **Events:** `publish(services, event)` and `publishScoped(…)`. A plain kit calls the Runtime's publish callback at once. A confined kit queues to a publisher thread (64 events or 1 MiB), so `OK` means queued; `publishAsync` waits for the Runtime's answer.
 - **Calling other modules:** `newRouteSet(services)`, `openRoute`, `renewRoute`, `closeRoute`, `materialize`, `prepareRc`, Runtime Control subscriptions; the typed `invoke`, `prepareInvoke` and `subscribe` from `<stem>_calls.nim`; `invokeAsync` in confined mode; `connectRemote` for another Runtime. Routes are established through Runtime Control (`establish_route`, RUNTIME §9.3); calls then go over the materialized route handle.
+- **Keeping a route:** `newLease(set, root, schema, …)` gives a `RouteLease` that stands where a route handle stands: `invoke`, `prepareInvoke`, `subscribe`; `invokeAsync`, `keepRenewed`, `closeAsync` and `releaseAsync` in confined mode. It follows `logos-sdk-common`'s ROUTE-LEASE.md (R1–R12).
 - **Caller and cancellation:** `services.caller()`, `services.isCancelled()`, and in async handlers `inv.caller()`, `inv.isCancelled()`.
 - **Destroy:** a plain kit runs `destroyModule`, drops its reference, ends the remote registry and frees the context. A confined kit runs `destroyModule` on the module thread (it may be async), drains the publisher, answers remaining jobs `NOT_READY`, and joins both threads before returning.
 
@@ -310,24 +312,26 @@ Every runtime module and generated kit is `{.push raises: [], gcsafe.}`, and han
 - **Callbacks** handed to the Runtime carry `{.lcnCallback.}` (registration first) or `{.lcnModuleThread.}` for posted procs, or a stated exemption; `lint-callbacks` checks this. Consumer callbacks run on whatever thread the binding uses, or, with a confined dispatcher, on the module thread in arrival order.
 - **Confined kit:** chronos's dispatcher on the module thread belongs to the kit; the author must never close or replace it, and must never block that thread (a synchronous `invoke` or Runtime Control call there can deadlock).
 
+- **Route leases:** a `RouteLease` is one block of C memory with a lock, a reference count and `nimcall` callbacks, so any thread may use it under orc and refc, and a use after its set's close is refused, not undefined. One renewal or open runs at a time. A use that may block runs it on its own thread; on a module thread it is a prepared Runtime Control call, and `materialize_route`, which has no asynchronous form, runs on a helper thread that the instance knows and its stop waits for. No callback runs under a lock of the kit. In a plain kit a carried subscription copies the events that arrive while it moves, or while its handler runs, and delivers them next, in order.
+
 ### FFI, ABI and Loading
 
 The C headers come from `logos-sdk-common` (`logos_types.h`, `logos_runtime.h`); `lcn-gen types|calls` writes the contract-specific `_types.h` and `_calls.h`. ABI version checks are common's (`ModuleInit`, route vtable and Runtime Control vtable version 3; async call, async provider and invocation context version 1). Libraries are built with `-d:noSignalHandler`, hidden C visibility and their own `--nimMainPrefix`, so a module's Nim runtime never meets the host's or another module's.
 
 ### Mobile
 
-Every kit defines `<module>StaticSymbols()`, and a test checks it names the same symbols as `lcn-common static-table`, so `direct_static` hosts on Android and iOS can register modules without `dlopen`. `tests/mobile.list` runs 11 suites on Android and iOS and skips 6 that need host-built libraries or host tools; Android runs on the x86_64 emulator (arm64 is built only) and iOS on the simulator on Apple silicon. `mobile-audit` is `logos-sdk-common`'s tool.
+Every kit defines `<module>StaticSymbols()`, and a test checks it names the same symbols as `lcn-common static-table`, so `direct_static` hosts on Android and iOS can register modules without `dlopen`. `tests/mobile.list` runs 15 suites on Android and iOS and skips 7 that need host-built libraries or host tools; Android runs on the x86_64 emulator (arm64 is built only) and iOS on the simulator on Apple silicon. `mobile-audit` is `logos-sdk-common`'s tool.
 
 ### Testing
 
-17 suites: the in-process ABI (`test_kit`), confined mode, `dlopen` with foreign threads, typed calls, consumer handles, the foreign-thread rule, remote bindings, wiping, regeneration and codecs, description round trips, the `lcn-conform` runner over Nim kits, common's stand-in and by-path harnesses over Nim kits, the `lcn.storage_fetch` contract, static tables, `logos_` names, and the author's guide (whose code blocks run verbatim). `kitbuild` builds each variant into its own directory with its own nimcache, locks concurrent builds, and turns strict destroy on by default.
+22 suites: the in-process ABI (`test_kit`), confined mode, `dlopen` with foreign threads, typed calls, consumer handles, the foreign-thread rule, remote bindings, route leases (plain values, plain, confined and remote, each against a mock Runtime in shared memory), wiping, regeneration and codecs, description round trips, the `lcn-conform` runner over Nim kits, its lease rows too, common's stand-in and by-path harnesses over Nim kits, the `lcn.storage_fetch` contract, static tables, `logos_` names, and the author's guide (whose code blocks run verbatim). `kitbuild` builds each variant into its own directory with its own nimcache, locks concurrent builds, and turns strict destroy on by default.
 
 ---
 
 ## 8. Known Limits
 
 - Kit output is **PROVISIONAL** until the spec owner settles INTERFACE App A.3 and A.4.
-- **No route lease** in the kit yet.
+- **Route lease:** on a module thread the first `lease.handle()` always answers `NOT_READY`; a deadline longer than the route's validity is never met; a blocking call inside a handler of the lease's own route costs a renewal and a new handle each time; at a new handle the same event may come twice, and nothing is replayed. In a plain kit up to 1,024 events wait for a slow handler after a move; past that the delivering thread waits, as in the handler itself.
 - Confined mode: publisher queue 64 events / 1 MiB, delivery bound 1,024, destroy waits up to 2 s for cancelled handlers. Events and end reports are not delivered once destroy begins, and posts queued at destroy end are dropped. Inside a handler, operations on the same handle answer `NOT_READY`.
 - `openRoute` does not follow continuations through a `connect_remote` binding.
 - macOS rebuilds are not byte-reproducible: publish one canonical build.
@@ -355,5 +359,5 @@ These disagree with the code and are left for a separate change:
 | [MODULE-KIT.md](MODULE-KIT.md) | The author's guide: a full confined example, generation, handlers, failures, configuration, publishing, calling other modules, wiping, building, packaging, foreign threads. |
 | [STORAGE-FETCH.md](STORAGE-FETCH.md) | The `lcn.storage_fetch` contract that storage providers implement and the Package Manager uses. |
 | `logos-sdk-common`'s `docs/ARCHITECTURE.md` | The language-neutral base this SDK builds on. |
-| `logos-sdk-common`'s `docs/ROUTE-LEASE.md` | Route-lease rules the kit will follow. |
+| `logos-sdk-common`'s `docs/ROUTE-LEASE.md` | Route-lease rules R1–R12. |
 | `logos-core-nim`'s `docs/ARCHITECTURE.md` | The Runtime that loads these modules. |

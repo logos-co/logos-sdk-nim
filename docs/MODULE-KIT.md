@@ -282,6 +282,90 @@ The same file serves plain and confined modules.
   Use the set, its handles and its calls on the module thread only.
 - A marked response (`_sensitive`) is erased once `onDone` returns: copy what you keep.
 
+### Route leases
+
+A route ends: its authority expires, its session or its connection is lost. `kit/lease` keeps one route
+usable instead, under the rules that every SDK shares: logos-sdk-common's `docs/ROUTE-LEASE.md` (R1-R12).
+
+```nim
+import logos_sdk/kit/lease # in a confined module: logos_sdk/kit/confinedlease
+
+let lease = ?newLease(set, meterRoot, meterSchema, onReplaced = moved, user = state)
+let reading = lease.invoke(MeterReadRequest(channel: 1)) # may renew, or open a new route, first
+let changes = ?lease.subscribe(MeterChangedEvent, onChanged, user = state)
+```
+
+- **Making one.** `newLease(set, root, schema, access, provider, requestKey, onReplaced, onEnd, user, clock)`
+  takes what `openRoute` takes for one route, and asks the Runtime nothing: the route opens at the first
+  use. `requestKey` is for that open only. `clock` is for tests: a wall clock in Unix milliseconds and a
+  clock that is never set, of which the smaller rest counts (R3). The set holds the lease; `close(set)`
+  closes it, and it is not used after that. Do not `release` a lease's handle.
+- **Callbacks are `nimcall` procedures with a `user` pointer,** as `subscribe`'s are. A lease is shared
+  memory of its own and works from any thread, under orc and refc. A closure, or a value of a refc heap,
+  does not go into it.
+- **Calls.** `lease.invoke(request, needsMs)` is the generated `invoke` on the lease's handle. When that
+  handle refused the call with NOT_AUTHORISED or NOT_READY, which means that the provider never saw it, the
+  lease makes it once more on another handle (R7). Any other failure is yours: the provider may have run
+  the call. `needsMs` is the least that the handle must have left.
+- **By hand.** `lease.handle(needsMs)` gives a handle for one use: do not keep it.
+  `lease.handleInstead(refused, needsMs)` gives another one after a refusal that `retryIsSafe(code)` allows.
+  `lease.prepareInvoke(request, onDone, user, timeoutMs)` prepares one call, which is not retried.
+- **Renewal.** It is due when less than a tenth of the validity, or 5 s, is left, and runs at the next use:
+  nothing renews from a timer. It keeps the handle and its subscriptions wherever the Runtime applied it to
+  them. After a renewal that failed or gained nothing the lease waits a quarter of what is left before the
+  next one, and the handle serves meanwhile. Only when a renewal was refused and the handle is gone does it
+  open a new route (R4). One renewal runs at a time, and serves every use that waits for it.
+- **Subscriptions.** `lease.subscribe(<Event>, onEvent, onEnd, onInvalid, user)` is one subscription for as
+  long as the lease lives: at a new handle the lease moves it there, then calls `onReplaced`. Events that
+  wait for your handler move with it, in order. `onEnd` hears only the subscription's own end or the
+  lease's, never a handle's. `unsubscribe` it once. An event may come twice at a new handle, and nothing is
+  replayed: read the state again where that matters. What you subscribed on a handle yourself you move in
+  `onReplaced(old, new, reopened, user)`.
+- **A module that only listens** makes no calls, so nothing renews for it. Call `lease.renewIfDue()` about
+  once a second, and act on its failure: it is the only sign that the lease has nothing for you.
+  `lease.renewNow()` renews although nothing is due, for a provider that ends an admission without traffic.
+  `lease.leftMs` is what the handle still has, or none when there is no live one.
+- **Callbacks** run one at a time and never under the lease's lock: on the module thread in confined mode;
+  else on the thread of the use that found them due, or on a thread of the lease's where that one must not
+  wait. In `onReplaced` a use of the lease gets the new handle and renews nothing. Each may close the lease,
+  and `onReplaced` and `onEnd` may close the set.
+- **A call inside a handler of the lease's own route** is refused for that handle, and made on another one:
+  each costs a renewal, a handle and a move. When the Runtime refuses the renewal, the call fails, and no
+  second route is opened. Make the call after the handler; in confined mode `invokeAsync` does that for you.
+- **Closing.** `lease.close()` releases the handles and closes the route by its name. From a callback, and on
+  a module thread, it returns at once and the rest ends in the background. `onEnd` does not hear it.
+
+**In confined mode** nothing may block the module thread, so import `logos_sdk/kit/confinedlease`, which
+exports `kit/lease` and adds futures:
+
+- `await lease.invokeAsync(request, timeoutMs)` waits for a handle that has `timeoutMs` left, which is the
+  call's deadline too, and retries as `invoke` does. Give a deadline: a call that outlives its handle ends with
+  TRANSPORT_ERROR. One longer than the route's validity can never be met, and answers NOT_READY. Cancelling
+  the future cancels the call.
+- `lease.handle(needsMs)` never waits there: it gives the current handle while that has the time, and else
+  answers NOT_READY while the renewal, or the first open, runs behind it. The blocking `invoke` and `renewNow`
+  are refused with NOT_READY and start nothing.
+- `asyncSpawn lease.keepRenewed(onFailed)` is the loop for a module that only listens; it ends with the
+  lease. `renewNowAsync` and `renewIfDueAsync` have the renewal's answer.
+- `await lease.closeAsync()` ends when nothing of the lease runs any more: await it in `destroyModule`.
+- Make the set with `newRouteSet(services)`. The module's stop waits for a handle that is being made, also
+  when nobody closed the lease.
+
+**Over a remote binding** (`connectRemote`, then `newRouteSet(binding)`), a lease ends with the binding (R11)
+and never gets a new admission by itself: connect again, make a new lease, and read your state again.
+
+- It ends with NOT_AUTHORISED when the admission's deadline is reached, or when a renewal and an open were both
+  refused and the handle has ended; with NOT_READY when the binding is released. Each subscription hears its
+  `onEnd` first, then the lease its own, once. Every later use answers the same code.
+- `release(binding)` does it all before it returns: it ends the leases, closes their routes, calls those
+  callbacks, waits for what still runs, and gives the binding back. It is refused inside a callback of the
+  binding or of a lease over it, and on a module thread while it would have to wait: there, use
+  `await releaseAsync(binding)`.
+- `connectRemote` waits up to 5 s for a release that still runs in the background, or it would get the
+  admission that the release is about to give up.
+- Under Mutual Runtime Enrollment there is no deadline: once the connection is lost each use fails with
+  TRANSPORT_ERROR, and the lease goes on.
+
 ## 7. Where the module runs
 
 A caller sees a provider only through its contract (INTERFACE l.2146-2147). The same library runs in
