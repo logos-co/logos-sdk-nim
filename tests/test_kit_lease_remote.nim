@@ -146,6 +146,16 @@ proc done(r: var Remote) =
     check r.far.calls[k].released.load
   check failures.load == 0
 
+var inOwnEnd: Atomic[bool]
+
+proc endsSlowly(s: S) {.nimcall, gcsafe, raises: [].} =
+  inOwnEnd.store(true)
+  sleep(50) # longer than a lease's end takes that does not wait
+  s.note("its handler is over")
+
+proc endOwn(h: ptr MockHandle) {.thread.} =
+  h.endSubscriptions(ecTimeout)
+
 suite "route lease over a remote binding: the admission's end (ROUTE-LEASE R11)":
   test "at its deadline, on either clock, told once":
     for confined in [false, true]:
@@ -188,6 +198,24 @@ suite "route lease over a remote binding: the admission's end (ROUTE-LEASE R11)"
         check soon(r.far.closes.load == 1)
         r.done()
         check r.s.ended.load == 1 and r.s.subEnded.load == 1
+
+  test "after an end handler that runs already, of the subscription's own end":
+    var r = remote(confined = false)
+    r.open()
+    r.s.inSubEnd = endsSlowly
+    inOwnEnd.store(false)
+    var t: Thread[ptr MockHandle]
+    createThread(t, endOwn, addr r.far.handles[0])
+    check soon(inOwnEnd.load)
+    r.far.wall.store(T0 + Admission)
+    check r.use() == ord(ecNotAuthorised)
+    check soon(r.s.ended.load == 1)
+    joinThread(t)
+    check r.s.told == @[
+      "subscription TIMEOUT", "its handler is over", "lease " & Denied
+    ]
+    r.done()
+    check r.s.subEnded.load == 1
 
   test "before it, when renewal and open are refused and the handle ended":
     for confined in [false, true]:

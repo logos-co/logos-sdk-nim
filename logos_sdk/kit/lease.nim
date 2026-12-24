@@ -1473,11 +1473,11 @@ proc carryOne(s: ptr LeaseSubObj, to: RouteHandle, mayWait: bool): bool =
 
 proc finishSub(s: ptr LeaseSubObj, code: ErrorCode, mayWait: bool): bool =
   ## [ROUTE-LEASE R11, R12] Ends it for its consumer with the lease, unless it has ended:
-  ## no handler of it starts any more, then its end callback runs. False when it would
-  ## wait for a handler and may not.
+  ## no handler of it starts any more, then its end callback runs. One that its own end
+  ## has begun has returned after this. False when it would wait for a handler and may not.
   acquire(s.lock)
   if not s.confined and not s.insideSub:
-    while not s.over and (s.running or s.moving):
+    while s.running or (s.moving and not s.over):
       if not mayWait:
         release(s.lock)
         return false
@@ -1500,7 +1500,7 @@ proc finishSub(s: ptr LeaseSubObj, code: ErrorCode, mayWait: bool): bool =
   true
 
 type SubFilter = enum
-  sfOpen ## not over
+  sfOpen ## not over, or a handler of it still runs on another thread
   sfUntried ## and not moved to the handle yet
 
 proc nextSub(l: RouteLease, which: SubFilter, to: RouteHandle): ptr LeaseSubObj =
@@ -1511,7 +1511,13 @@ proc nextSub(l: RouteLease, which: SubFilter, to: RouteHandle): ptr LeaseSubObj 
     var s = l.subs
     while s != nil and result == nil:
       acquire(s.lock)
-      if not s.over and (which == sfOpen or (s.on != to and s.tried != to)):
+      let wanted =
+        case which
+        of sfOpen:
+          not s.over or (s.running and not s.confined and not s.insideSub)
+        of sfUntried:
+          not s.over and s.on != to and s.tried != to
+      if wanted:
         result = s
       release(s.lock)
       s = s.next

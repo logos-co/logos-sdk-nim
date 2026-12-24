@@ -356,7 +356,8 @@ and never gets a new admission by itself: connect again, make a new lease, and r
 
 - It ends with NOT_AUTHORISED when the admission's deadline is reached, or when a renewal and an open were both
   refused and the handle has ended; with NOT_READY when the binding is released. Each subscription hears its
-  `onEnd` first, then the lease its own, once. Every later use answers the same code.
+  `onEnd` first. When all of those have returned, the lease hears its own, once. Every later use answers the
+  same code.
 - `release(binding)` does it all before it returns: it ends the leases, closes their routes, calls those
   callbacks, waits for what still runs, and gives the binding back. It is refused inside a callback of the
   binding or of a lease over it, and on a module thread while it would have to wait: there, use
