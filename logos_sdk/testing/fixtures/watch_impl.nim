@@ -37,21 +37,63 @@
 ## - 14 reads slot `slot`: `value` its code, or 255 while it has not
 ##   completed, and `note` its label.
 ##
+## The route lease (logos-sdk-common docs/ROUTE-LEASE.md), each at the time `value`
+## (Unix ms, the stage's clock; 0 keeps the last), for `lcn-conform consumer --lease`:
+## - 40 opens it (`value` its `expires_at`, `note` its route id). With a line
+##   `remote:HEX` in `watch.cmd` it is over that endpoint's binding (`connectRemote`);
+## - 41 reads `channel` with a deadline of `slot` ms by hand: `handle`, then, when
+##   `retryIsSafe` allows, once more on `handleInstead`; 46 through `lease.invoke`;
+## - 42 is `renewIfDue`; 51 `renewNow`; 52 `leftMs`; 45 renews its route directly;
+## - 43 subscribes to `meter.changed_event` through it: the lease carries it to each
+##   new handle when `route` is 1, the replacement hook when it is 2;
+## - 44 answers `replaced=N reopens=N attempts=N`, `value` its `expiresAt`;
+## - 48 sets its monotonic clock (0: it follows the wall clock);
+## - 49 closes it (`route` 0), or the set (1), or releases the remote binding (3);
+## - 50 answers its own end: `code` 255 until then, `value` how often it was told, and
+##   `note` `subends=N`, the subscription ends heard before the first;
+## - 54 with `slot` 1 has 43's next handler read `channel` through `lease.invoke`; with
+##   `slot` 0 it answers that read.
+##
 ## Handlers, end callbacks and completions record in shared C memory, with no
 ## GC'd value: they run on whatever thread the binding uses (refc).
 
 {.used.} # imported by the tests for the C symbols it exports
 import std/[atomics, locks, os, strutils]
 import ../generated/[meter_module_calls, watch_module_kit]
-import ../../kit/routes
+import ../../codegen/rc_root
+import ../../kit/[lease, remote]
 
 const
   MaxRoutes = 4
   MaxCalls = 256
   MaxSubs = 64
   Pending = 255
+  NoChannel = high(uint32)
 
 type
+  LeaseProbe = object ## Ops 40-54.
+    now: Atomic[uint64]
+    monotonic: Atomic[uint64] ## 0: follows `now`
+    endCode: Atomic[int]
+    endRuns: Atomic[uint64]
+    subEndsAtEnd: Atomic[int]
+    replaced: Atomic[int]
+    reopens: Atomic[int]
+    attempts: Atomic[int]
+    lease: Atomic[RouteLease]
+    callChannel: Atomic[uint32] ## op 54's
+    callCode: Atomic[int]
+    callValue: Atomic[uint64]
+    # Under `Shared.lock`:
+    byHook: bool
+    hookSub: Subscription
+    carried: LeaseSubscription
+    hasHookSub, hasCarried: bool
+    remote: RemoteBinding ## op 40's, set once
+    remoteSet: RouteSet
+    endpoint: ptr UncheckedArray[uint8] ## nil: the module's own binding
+    endpointLen: int
+
   CallSlot = object
     owner: ptr Shared ## the completion's `user` is its slot
     call: PreparedCall
@@ -61,6 +103,7 @@ type
 
   Shared = object ## Plain data in shared memory: callbacks run on any thread.
     lock: Lock
+    services: ModuleServices
     set: RouteSet
     root: ContractRoot
     schema: ptr UncheckedArray[uint8]
@@ -82,6 +125,8 @@ type
     subEnds: array[16, Atomic[int]]
     reported: Atomic[int]
     dir: array[1025, char] ## the state directory
+    leased: LeaseProbe
+    setClosed: Atomic[bool]
 
   Watch* = ref object
     shared: ptr Shared
@@ -138,6 +183,66 @@ proc onHeard(ev: MeterChangedEvent, user: pointer) {.nimcall, gcsafe, raises: []
   while s.held.load:
     sleep(1)
   s.holding -= 1
+
+# The lease's callbacks ------------------------------------------------------------------
+
+proc wallClock(user: pointer): uint64 {.nimcall, gcsafe, raises: [].} =
+  cast[ptr Shared](user).leased.now.load
+
+proc monoClock(user: pointer): uint64 {.nimcall, gcsafe, raises: [].} =
+  let p = addr cast[ptr Shared](user).leased
+  result = p.monotonic.load
+  if result == 0:
+    result = p.now.load
+
+proc onLeaseEnd(code: ErrorCode, user: pointer) {.nimcall, gcsafe, raises: [].} =
+  let s = cast[ptr Shared](user)
+  if s.leased.endRuns.fetchAdd(1) > 0:
+    return
+  var heard = 0
+  for n in s.subEnds.mitems:
+    heard += n.load
+  s.leased.subEndsAtEnd.store(heard)
+  s.leased.endCode.store(ord(code))
+
+proc onReplaced(
+    old, new: RouteHandle, reopened: bool, user: pointer
+) {.nimcall, gcsafe, raises: [].} =
+  let s = cast[ptr Shared](user)
+  s.leased.replaced += 1
+  if reopened:
+    s.leased.reopens += 1
+  var moves: bool
+  withLock s.lock:
+    moves = s.leased.byHook
+  if not moves:
+    return
+  # [ROUTE-LEASE R6] Subscribe on the new handle, then end the old subscription.
+  let sub = new.subscribe(MeterChangedEvent, onHeard, onSubEnd, nil, s).valueOr:
+    return
+  var last: Subscription
+  withLock s.lock:
+    last = s.leased.hookSub
+    s.leased.hookSub = sub
+  discard last.unsubscribe()
+
+proc onLeasedHeard(
+    ev: MeterChangedEvent, user: pointer
+) {.nimcall, gcsafe, raises: [].} =
+  onHeard(ev, user)
+  let p = addr cast[ptr Shared](user).leased
+  let channel = p.callChannel.exchange(NoChannel)
+  if channel == NoChannel:
+    return
+  let r = p.lease.load.invoke(MeterReadRequest(channel: channel))
+  if r.isOk:
+    p.callValue.store(r.get.reading.value)
+  p.callCode.store(codeOf(r))
+
+proc onLeasedSubEnd(
+    sub: LeaseSubscription, reason: ErrorCode, user: pointer
+) {.nimcall, gcsafe, raises: [].} =
+  cast[ptr Shared](user).subEnds.bump(ord(reason))
 
 proc onRead(
     outcome: Result[MeterReadResponse, InvocationFailure], user: pointer
@@ -205,7 +310,19 @@ proc initModule(_: type Watch, init: ModuleInit): Result[Watch, InvocationFailur
   copyMem(s.schema, unsafeAddr schema[0], schema.len)
   s.schemaLen = schema.len
   s.dir.put(dir)
+  s.services = init.services
   s.all = "all" in words[2 .. ^1]
+  s.leased.endCode.store(Pending)
+  s.leased.callCode.store(Pending)
+  s.leased.callChannel.store(NoChannel)
+  for w in words[2 .. ^1]:
+    if w.startsWith("remote:"):
+      let bytes = unhex(w["remote:".len .. ^1]).valueOr:
+        return err(failure(ecInvalidParams, "the endpoint: " & error))
+      if bytes.len > 0:
+        s.leased.endpoint = cast[ptr UncheckedArray[uint8]](allocShared0(bytes.len))
+        copyMem(s.leased.endpoint, unsafeAddr bytes[0], bytes.len)
+        s.leased.endpointLen = bytes.len
   s.set = newRouteSet(init.services).valueOr:
     deallocShared(s.schema)
     deallocShared(s)
@@ -219,13 +336,25 @@ proc initModule(_: type Watch, init: ModuleInit): Result[Watch, InvocationFailur
       return err(r.error)
   ok(Watch(shared: s))
 
+proc closeSet(s: ptr Shared) =
+  if not s.setClosed.exchange(true):
+    discard s.set.close()
+
 proc destroyModule(m: Watch) =
   let s = m.shared
-  discard s.set.close()
+  if s.leased.hasCarried and not s.setClosed.load:
+    discard s.leased.carried.unsubscribe()
+  if not s.leased.remoteSet.isNil:
+    if not s.leased.remote.isReleased:
+      discard s.leased.remote.release()
+    discard s.leased.remoteSet.close()
+  s.closeSet()
   try:
     writeFile(text(s.dir) / "watch.counts", countsNote(s) & "\n" & $s.last.load & "\n")
   except IOError:
     discard # the test then finds no file
+  if s.leased.endpoint != nil:
+    deallocShared(s.leased.endpoint)
   deallocShared(s.schema)
   deallocShared(s)
 
@@ -263,6 +392,155 @@ proc prepared(
     c.get.cancel()
   c.get.submit()
   ok(answer(0, uint64(slot)))
+
+proc leaseSet(s: ptr Shared): RouteSet =
+  ## The set the lease is made from: the remote binding's once there is one.
+  if s.leased.remoteSet.isNil: s.set else: s.leased.remoteSet
+
+proc openLease(s: ptr Shared): Result[WatchProbeResponse, InvocationFailure] =
+  let p = addr s.leased
+  if p.endpoint != nil:
+    p.remote = s.services.connectRemote(
+      p.endpoint.toOpenArray(0, p.endpointLen - 1), ExpectedRcSchemaRoot
+    ).valueOr:
+      return ok(answer(ord(error.code), 0, error.message))
+    p.remoteSet = ?newRouteSet(p.remote)
+  let l = s.leaseSet.newLease(
+    s.root,
+    s.schema.toOpenArray(0, s.schemaLen - 1),
+    onReplaced = onReplaced,
+    onEnd = onLeaseEnd,
+    user = s,
+    clock = LeaseClock(wallMs: wallClock, monoMs: monoClock, user: s),
+  )
+  if l.isErr:
+    return ok(answer(codeOf(l), 0, l.error.message.get("")))
+  let first = l.get.handle()
+  if first.isErr:
+    return ok(answer(codeOf(first), 0, first.error.message.get("")))
+  p.lease.store(l.get)
+  ok(answer(0, l.get.expiresAt.get(0), l.get.routeId))
+
+proc subscribeLeased(s: ptr Shared, how: uint32): int =
+  ## Op 43. A second one ends the first.
+  let p = addr s.leased
+  var
+    old: Subscription
+    oldCarried: LeaseSubscription
+    hadHook, hadCarried = false
+  if how == 1:
+    let sub =
+      p.lease.load.subscribe(MeterChangedEvent, onLeasedHeard, onLeasedSubEnd, nil, s)
+    if sub.isErr:
+      return codeOf(sub)
+    withLock s.lock:
+      hadCarried = p.hasCarried
+      oldCarried = p.carried
+      hadHook = p.hasHookSub
+      old = p.hookSub
+      p.carried = sub.get
+      p.hasCarried = true
+      p.hasHookSub = false
+      p.byHook = false
+  else:
+    let h = p.lease.load.handle().valueOr:
+      return codeOf(error)
+    let sub = h.subscribe(MeterChangedEvent, onHeard, onSubEnd, nil, s)
+    if sub.isErr:
+      return codeOf(sub)
+    withLock s.lock:
+      hadCarried = p.hasCarried
+      oldCarried = p.carried
+      hadHook = p.hasHookSub
+      old = p.hookSub
+      p.hookSub = sub.get
+      p.hasHookSub = true
+      p.hasCarried = false
+      p.byHook = how == 2
+  if hadHook:
+    discard old.unsubscribe()
+  if hadCarried:
+    discard oldCarried.unsubscribe()
+
+proc leaseOp(
+    s: ptr Shared, request: WatchProbeRequest
+): Result[WatchProbeResponse, InvocationFailure] =
+  let p = addr s.leased
+  if request.value > 0 and request.op notin [44'u32, 45]:
+    p.now.store(request.value)
+  if request.op == 40:
+    return s.openLease()
+  let l = p.lease.load
+  if l.isNil:
+    return err(failure(ecInvalidParams, "no lease"))
+  let read = MeterReadRequest(channel: request.channel)
+  case request.op
+  of 41:
+    let needsMs = uint64(request.slot)
+    p.attempts.store(0)
+    let h = l.handle(needsMs).valueOr:
+      return ok(answer(codeOf(error), 0, l.routeId))
+    p.attempts += 1
+    var r = h.invoke(read)
+    if r.isErr and retryIsSafe(r.error.code):
+      let other = l.handleInstead(h, needsMs)
+      if other.isOk:
+        p.attempts += 1
+        r = other.get.invoke(read)
+    if r.isErr:
+      return ok(answer(codeOf(r), 0, l.routeId))
+    ok(answer(0, r.get.reading.value, l.routeId))
+  of 42:
+    let r = l.renewIfDue()
+    ok(answer(codeOf(r), l.expiresAt.get(0), l.routeId))
+  of 43:
+    ok(answer(s.subscribeLeased(request.route)))
+  of 44:
+    ok(
+      answer(
+        0,
+        l.expiresAt.get(0),
+        "replaced=" & $p.replaced.load & " reopens=" & $p.reopens.load & " attempts=" &
+          $p.attempts.load,
+      )
+    )
+  of 45:
+    let r = s.leaseSet.renewRoute(l.routeId)
+    if r.isErr:
+      return ok(answer(codeOf(r)))
+    ok(answer(0, r.get.route.expires_at.get(0), r.get.route.route))
+  of 46:
+    let r = l.invoke(read)
+    if r.isErr:
+      return ok(answer(codeOf(r), 0, l.routeId))
+    ok(answer(0, r.get.reading.value, l.routeId))
+  of 49:
+    case request.route
+    of 0:
+      discard l.close()
+    of 1:
+      s.closeSet()
+    of 3:
+      discard p.remote.release()
+    else:
+      discard
+    ok(answer(0))
+  of 51:
+    let r = l.renewNow()
+    ok(answer(codeOf(r), l.expiresAt.get(0), l.routeId))
+  of 52:
+    let left = l.leftMs
+    if left.isNone:
+      return ok(answer(ord(ecNotReady)))
+    ok(answer(0, left.get))
+  of 54:
+    if request.slot == 0:
+      return ok(answer(p.callCode.load, p.callValue.load))
+    p.callCode.store(Pending)
+    p.callChannel.store(request.channel)
+    ok(answer(0))
+  else:
+    err(failure(ecInvalidParams, "no op " & $request.op))
 
 proc probe(
     m: Watch, request: WatchProbeRequest
@@ -380,6 +658,19 @@ proc probe(
     ok(answer(codeOf(s.set.release(h))))
   of 16:
     s.prepared(request, cancelFirst = true)
+  of 40 .. 46, 49, 51, 52, 54:
+    s.leaseOp(request)
+  of 48:
+    s.leased.monotonic.store(request.value)
+    ok(answer(0))
+  of 50:
+    ok(
+      answer(
+        s.leased.endCode.load,
+        s.leased.endRuns.load,
+        "subends=" & $s.leased.subEndsAtEnd.load,
+      )
+    )
   else:
     err(failure(ecInvalidParams, "no op " & $request.op))
 

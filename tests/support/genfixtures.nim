@@ -184,6 +184,19 @@ let nimFixtures* = [
     confined: true,
     asyncApi: true,
   ),
+  # [DECISIONS G1404] The stand-in's consumer as a confined kit: a route lease on a
+  # module thread (tests/kit/watch_confined_impl.nim).
+  NimFixture(
+    module: "watch_module_types.nim", home: confinedSensorDir, primary: watchDocument
+  ),
+  NimFixture(
+    module: "watch_module_kit.nim",
+    home: confinedSensorDir,
+    primary: watchDocument,
+    kit: true,
+    confined: true,
+    asyncApi: true,
+  ),
   # [DECISIONS G339] The INTERFACE l.2833-2840 cases as kits: an interface-only
   # provider, an events-only interface with an earlier contract, a types-only
   # primary with a callable interface, and lifecycle without contracts.
@@ -267,6 +280,8 @@ const exportFixtures* = [
   ExportFixture(kit: "ledger_module_kit.nim", kind: elGnu),
   ExportFixture(kit: "sensor_module_kit.nim", kind: elDarwin, home: confinedSensorDir),
   ExportFixture(kit: "sensor_module_kit.nim", kind: elGnu, home: confinedSensorDir),
+  ExportFixture(kit: "watch_module_kit.nim", kind: elDarwin, home: confinedSensorDir),
+  ExportFixture(kit: "watch_module_kit.nim", kind: elGnu, home: confinedSensorDir),
   ExportFixture(kit: "metrics_only_module_kit.nim", kind: elDarwin),
   ExportFixture(kit: "metrics_only_module_kit.nim", kind: elGnu),
   ExportFixture(kit: "gauge_module_kit.nim", kind: elDarwin),
