@@ -377,6 +377,9 @@ and never gets a new admission by itself: connect again, make a new lease, and r
   at once and leaves the rest to the release: what the callbacks and the clock use is yours again only when
   the release has ended. What other threads do on the binding itself, without a set, must have returned
   before, and nothing uses the binding afterwards (INTERFACE l.3957, l.3960).
+- When the module's stop finds a release unfinished, it does the rest itself and calls none of your
+  callbacks, and the future of `releaseAsync` does not end. Whatever they free, your `destroyModule` must
+  free too.
 - `connectRemote` waits up to 5 s for a release that still runs in the background, or it would get the
   admission that the release is about to give up. It does not wait on a confined module's thread, nor inside
   a callback: connect after `await releaseAsync(binding)` there, or when the callback has returned.
