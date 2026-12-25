@@ -234,6 +234,7 @@ type
 
     tellFirst, tellLast: ptr Tell
     telling: bool ## a thread runs them
+    reading: int ## threads in the consumer's clock
     tellPosted: bool
     tellTask: TaskNode
 
@@ -479,18 +480,34 @@ proc keep(s: ptr LeaseSubObj) =
 # Time ------------------------------------------------------------------------------
 
 proc now(l: RouteLease): LeaseTime =
-  ## Never under a lock: a test's clock is its own code.
-  if l.clock.wallMs != nil:
-    result.wall = l.clock.wallMs(l.clock.user)
+  ## Never under a lock: a test's clock is its own code. [ROUTE-LEASE R12] It is the
+  ## consumer's as the callbacks are: a closed lease reads the system's instead, and the
+  ## set's close waits for a reading.
+  var clock: LeaseClock
+  if l.clock.wallMs != nil or l.clock.monoMs != nil:
+    acquire(l.lock)
+    if not l.closed:
+      clock = l.clock
+      inc l.reading
+    release(l.lock)
+  let given = clock.wallMs != nil or clock.monoMs != nil
+  if clock.wallMs != nil:
+    result.wall = clock.wallMs(clock.user)
   else:
     let t = getTime()
     result.wall = uint64(t.toUnix) * 1000 + uint64(t.nanosecond div 1_000_000)
-  if l.clock.monoMs != nil:
-    result.mono = l.clock.monoMs(l.clock.user)
-  elif l.clock.wallMs != nil:
+  if clock.monoMs != nil:
+    result.mono = clock.monoMs(clock.user)
+  elif clock.wallMs != nil:
     result.mono = result.wall
   else:
     result.mono = uint64(getMonoTime().ticks div 1_000_000)
+  if given:
+    acquire(l.lock)
+    dec l.reading
+    if l.reading == 0:
+      broadcast(l.changed)
+    release(l.lock)
 
 # What the lease holds, under its lock ------------------------------------------------
 
@@ -2439,12 +2456,12 @@ proc guestIsOpen(p: pointer): bool {.nimcall, gcsafe, raises: [].} =
 
 proc guestClose(p: pointer) {.nimcall, gcsafe, raises: [].} =
   ## With its set, which may not go before the lease's handles, and whose owner then frees
-  ## what the callbacks use: it waits for one that another thread runs.
+  ## what the callbacks and the clock use: it waits for one that another thread runs.
   let l = cast[RouteLease](p)
   l.shut()
   l.releaseDeferred()
   acquire(l.lock)
-  while l.releasing > 0 or (l.telling and not l.tellingHere):
+  while l.releasing > 0 or l.reading > 0 or (l.telling and not l.tellingHere):
     wait(l.changed, l.lock)
   release(l.lock)
   if l.dispatch.confined:

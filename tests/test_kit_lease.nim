@@ -872,6 +872,12 @@ proc oneCall(w: Work) {.thread.} =
     else:
       w.bad[] += 1
 
+proc closeSet(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    if w.r.set.close().isOk:
+      w.served[] += 1
+
 suite "route lease: threads (ROUTE-LEASE R8) [G348]":
   test "one renewal serves every use that waits for it":
     let r = rig()
@@ -914,7 +920,8 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
       createThread(t, caller, w)
     createThread(events, publisher, w)
     var moves = 0
-    while moves <= 5 or not stop.load: # a busy machine may be done with the events first
+    while moves <= 5 or not stop.load:
+      # a busy machine may be done with the events first
       if moves < 300: # the mock has 512 handles, and a sanitizer's run is slow
         let h = r.lease.handle().expect("a handle")
         discard r.lease.handleInstead(h).expect("another handle")
@@ -1040,6 +1047,69 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
     joinThread(u)
     r.rc.hook = nil
     r.done()
+
+  test "after its set's close a lease reads the consumer's clock no more":
+    let rc = newMock()
+    let seen = newSeen(rc)
+    var c: OwnedClock
+    c.rc = rc
+    var r = Rig(rc: rc, set: newRouteSet(addr rc.binding).expect("a set"), seen: seen)
+    r.lease =
+      r.set.newLease(rcSchema().root, Schema, clock = clockOf(addr c)).expect("a lease")
+    rc.hookUser = seen
+    rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      if what == "materialize":
+        let s = cast[ptr Seen](rc.hookUser)
+        s.got.store(1)
+        s.awaitGate()
+    var stop: Atomic[bool]
+    var bad, served: Atomic[int]
+    var t: Thread[Work]
+    createThread(
+      t,
+      oneCall,
+      Work(r: r, lease: r.lease, stop: addr stop, bad: addr bad, served: addr served),
+    )
+    check soon(seen.got.load == 1)
+    check r.set.close().isOk
+    c.freed.store(true)
+    seen.gate.store(true)
+    joinThread(t)
+    check bad.load == 1
+    check c.late.load == 0
+    rc.hook = nil
+
+  test "a set's close waits for a reading of the consumer's clock":
+    let rc = newMock()
+    let seen = newSeen(rc)
+    var c: OwnedClock
+    c.rc = rc
+    var r = Rig(rc: rc, set: newRouteSet(addr rc.binding).expect("a set"), seen: seen)
+    r.lease =
+      r.set.newLease(rcSchema().root, Schema, clock = clockOf(addr c)).expect("a lease")
+    c.holds.store(true)
+    var stop: Atomic[bool]
+    var bad, served, closed: Atomic[int]
+    var t, u: Thread[Work]
+    let w =
+      Work(r: r, lease: r.lease, stop: addr stop, bad: addr bad, served: addr served)
+    createThread(t, oneCall, w)
+    check soon(c.reading.load)
+    var closes = w
+    closes.served = addr closed
+    createThread(u, closeSet, closes)
+    check not eventually(
+      proc(): bool =
+        {.cast(gcsafe).}:
+          closed.load == 1,
+      60,
+    )
+    c.holds.store(false)
+    joinThread(u)
+    c.freed.store(true)
+    joinThread(t)
+    check closed.load == 1
+    check c.late.load == 0
 
   test "a close while it opens closes the new route too":
     let r = rig()

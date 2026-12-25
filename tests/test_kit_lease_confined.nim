@@ -101,6 +101,8 @@ const
   NotReady = -ord(ecNotReady)
   Cancelled = -ord(ecCancelled)
 
+var clockForLease: ptr OwnedClock ## of the test that gives its lease one
+
 suite "confined route lease: opens and renewals in the background (ROUTE-LEASE R8)":
   test "the plain form never waits; a future waits for the handle":
     var (i, rc, s) = made(manual = true)
@@ -512,6 +514,42 @@ suite "confined route lease: ends (ROUTE-LEASE R4, R8)":
     rc.manual.store(false)
     i.settle()
     i.done()
+
+  test "after its set's close a lease reads the module's clock no more":
+    var (i, rc, s) = made()
+    var c: OwnedClock
+    c.rc = rc
+    clockForLease = addr c
+    i.run(
+      proc(s: S) {.nimcall, gcsafe, raises: [].} =
+        must s.lease.close().isOk
+        let l = s.set.newLease(rcSchema().root, Schema, clock = clockOf(clockForLease))
+        must l.isOk
+        if l.isOk:
+          s.lease = l.unsafeGet
+    )
+    rc.hookUser = s
+    rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      if what == "materialize":
+        let s = cast[S](rc.hookUser)
+        s.invalid.store(1)
+        s.awaitGate()
+    let waits = i.start(readOnce)
+    check soon(s.invalid.load == 1)
+    s.invalid.store(0)
+    i.run(
+      proc(s: S) {.nimcall, gcsafe, raises: [].} =
+        must s.set.close().isOk
+        s.set = nil
+    )
+    c.freed.store(true)
+    s.gate.store(true)
+    check waits.ended
+    check s.got.load == NotReady
+    rc.hook = nil
+    i.settle()
+    i.done()
+    check c.late.load == 0
 
   test "the module's stop with nothing closed":
     # An open that is never answered, a handle being made, and a lease in use.

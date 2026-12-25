@@ -3,7 +3,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[atomics, locks]
+import std/[atomics, locks, os]
 import logos_sdk/kit/lease
 import logos_sdk/codegen/kitrt
 import logos_sdk/testing/generated/meter_module_calls
@@ -132,6 +132,24 @@ proc seenInvalid*(
 proc clockOf*(rc: ptr MockRc, both = false): LeaseClock =
   ## The mock's: its wall clock for both, or two.
   LeaseClock(wallMs: mockClock, monoMs: (if both: mockMono else: nil), user: rc)
+
+type OwnedClock* = object ## A clock that its owner may free after the set's close.
+  rc*: ptr MockRc
+  freed*: Atomic[bool] ## it has: a reading now is a fault
+  late*: Atomic[int] ## such readings
+  holds*, reading*: Atomic[bool] ## while `holds`, a reading waits, and says so
+
+proc ownedClock(user: pointer): uint64 {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr OwnedClock](user)
+  if c.freed.load:
+    c.late += 1
+  while c.holds.load:
+    c.reading.store(true)
+    sleep(1)
+  c.rc.wall.load
+
+proc clockOf*(c: ptr OwnedClock): LeaseClock =
+  LeaseClock(wallMs: ownedClock, user: c)
 
 proc leaseOn*(
     set: RouteSet, rc: ptr MockRc, seen: ptr Seen, key = "", twoClocks = false
