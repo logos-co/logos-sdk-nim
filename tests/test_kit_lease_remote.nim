@@ -139,7 +139,7 @@ proc done(r: var Remote, own: Step = nil) =
   ## The instance's stop: whatever is left ends, once, and last the binding. `own` is the
   ## module's own destroy.
   if r.confined:
-    r.inst.destroy(own)
+    r.inst.destroy(own) # nothing, when the test has done it
   else:
     plainOwn = (own, r.s)
     kitDestroy(r.ctx, disposePlain)
@@ -806,19 +806,15 @@ proc endTheUse(what: cstring) {.nimcall, gcsafe, raises: [].} =
     must soon(useOver.load)
 
 proc holdTheDrop(what: cstring) {.nimcall, gcsafe, raises: [].} =
-  ## The use's thread frees its lease and has not taken it out of the list yet.
+  ## A thread that takes its lease out of the list has not done it yet.
   if what == "run":
     running.store(true)
   elif what == "drop" and not dropping.exchange(true):
-    discard eventually(
-      proc(): bool =
-        running.load,
-      100,
-    )
-
-proc holdTheClose(what: cstring) {.nimcall, gcsafe, raises: [].} =
-  if what == "drop" and not dropping.exchange(true):
     must soon(mayRelease.load)
+
+proc stopsInstance(inst: ptr Instance) {.thread.} =
+  inst[].destroy()
+  stopped.store(true)
 
 proc closesSet(s: S) {.thread.} =
   must s.set.close().isOk
@@ -842,10 +838,19 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     finalsPause = holdTheDrop
     r.s.gate.store(true)
     check soon(dropping.load)
-    r.done()
-    check not running.load
+    var stop: Thread[ptr Instance]
+    createThread(stop, stopsInstance, addr r.inst)
+    check not eventually(
+      proc(): bool =
+        stopped.load or running.load,
+      60,
+    )
+    mayRelease.store(true)
     joinThread(t)
+    joinThread(stop)
     finalsPause = nil
+    check not running.load
+    r.done()
     check useOver.load and failures.load == 0
     check r.near.closes.load == 1 and r.near.handles[0].releases.load == 1
 
@@ -854,7 +859,7 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     r.ownSet()
     for flag in [addr dropping, addr mayRelease, addr stopped]:
       flag[].store(false)
-    finalsPause = holdTheClose
+    finalsPause = holdTheDrop
     var t: Thread[S]
     var stop: Thread[ptr LogosModuleContext]
     createThread(t, closesSet, r.s)
