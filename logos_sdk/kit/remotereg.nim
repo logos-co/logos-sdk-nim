@@ -30,7 +30,10 @@
 
 import std/[atomics, locks, typedthreads]
 import logos_sdk_common/abi/types
+import logos_sdk_common/base/testhooks
 import ../codegen/handover
+
+testHooksMarker("remotereg")
 
 proc cCalloc(n, size: csize_t): pointer {.importc: "calloc", header: "<stdlib.h>".}
 proc cFree(p: pointer) {.importc: "free", header: "<stdlib.h>".}
@@ -103,7 +106,10 @@ type
     next: ptr Helper
 
   Final* = object ## What `endRegistry` ends when nothing else did.
-    run*: proc(f: ptr Final) {.nimcall, gcsafe, raises: [].}
+    hold*: proc(f: ptr Final): bool {.nimcall, gcsafe, raises: [].}
+      ## Under the registry's lock: keeps what `f` is part of until `run` lets it go.
+      ## False once its last user frees it: that thread takes `f` out (`dropFinal`).
+    run*: proc(f: ptr Final) {.nimcall, gcsafe, raises: [].} ## after a `hold`
     linked: bool
     next, prev: ptr Final
 
@@ -127,6 +133,7 @@ type
     gates*: ptr Gate
     helpers: ptr Helper ## under `lock`
     finals: ptr Final ## under `lock`
+    dropped: Cond ## with `lock`: a final was taken out
     gone: Atomic[bool] ## the module's own destroy has run, or its creation has failed
 
 proc newRegistry*(): pointer =
@@ -134,6 +141,7 @@ proc newRegistry*(): pointer =
   let r = cast[ptr Registry](cCalloc(1, csize_t(sizeof(Registry))))
   if r != nil:
     initLock(r.lock)
+    initCond(r.dropped)
   r
 
 proc endModule*(r: pointer) =
@@ -336,6 +344,17 @@ proc startHelper*(
     cFree(h)
   joinAll(ended)
 
+when defined(lcnTestHooks):
+  var finalsPause*: proc(what: cstring) {.nimcall, gcsafe, raises: [].}
+    ## Test hook, for what must not meet: "run" before `endRegistry` runs a final, "drop"
+    ## before `dropFinal` takes one out. Not under the registry's lock.
+
+template pauseAt(what: static cstring) =
+  when defined(lcnTestHooks):
+    {.cast(gcsafe).}:
+      if finalsPause != nil:
+        finalsPause(what)
+
 proc addFinal*(r: pointer, f: ptr Final) =
   ## `f.run` is called by `endRegistry`, unless `dropFinal` came first.
   let reg = cast[ptr Registry](r)
@@ -350,19 +369,26 @@ proc addFinal*(r: pointer, f: ptr Final) =
   f.linked = true
   release(reg.lock)
 
+proc unlinkLocked(reg: ptr Registry, f: ptr Final) =
+  if not f.linked:
+    return
+  f.linked = false
+  if f.prev != nil:
+    f.prev.next = f.next
+  else:
+    reg.finals = f.next
+  if f.next != nil:
+    f.next.prev = f.prev
+
 proc dropFinal*(r: pointer, f: ptr Final) =
+  ## `endRegistry` does not run `f` any more, unless it has taken it.
   let reg = cast[ptr Registry](r)
   if reg == nil:
     return
+  pauseAt("drop")
   acquire(reg.lock)
-  if f.linked:
-    f.linked = false
-    if f.prev != nil:
-      f.prev.next = f.next
-    else:
-      reg.finals = f.next
-    if f.next != nil:
-      f.next.prev = f.prev
+  reg.unlinkLocked(f)
+  broadcast(reg.dropped)
   release(reg.lock)
 
 proc joinHelpers*(r: pointer): bool =
@@ -401,11 +427,17 @@ proc endRegistry*(r: pointer) =
   discard joinHelpers(r)
   while true:
     acquire(reg.lock)
-    let f = reg.finals
+    var f = reg.finals
+    while f != nil and not f.hold(f):
+      # A use on another thread was its last, and frees it: it needs the registry for that.
+      wait(reg.dropped, reg.lock)
+      f = reg.finals
+    if f != nil:
+      reg.unlinkLocked(f)
     release(reg.lock)
     if f == nil:
       break
-    dropFinal(r, f)
+    pauseAt("run")
     f.run(f)
   # Those that a use on another thread started until its lease ended here. No lease can
   # start one now.
@@ -435,6 +467,7 @@ proc endRegistry*(r: pointer) =
       h = nextHandler
     freeGate(g)
     g = nextGate
+  deinitCond(reg.dropped)
   deinitLock(reg.lock)
   cFree(reg)
 

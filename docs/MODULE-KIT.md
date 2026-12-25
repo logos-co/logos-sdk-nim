@@ -351,8 +351,10 @@ let changes = ?lease.subscribe(MeterChangedEvent, onChanged, user = state)
 - **A call inside a handler of the lease's own route** is refused for that handle, and made on another one:
   each costs a renewal, a handle and a move. When the Runtime refuses the renewal, the call fails, and no
   second route is opened. Make the call after the handler; in confined mode `invokeAsync` does that for you.
-- **Closing.** `lease.close()` releases the handles and closes the route by its name. From a callback, and on
-  a module thread, it returns at once and the rest ends in the background. `onEnd` does not hear it.
+- **Closing.** `lease.close()` releases the handles and closes the route by its name. From a subscription's
+  handler, and on a module thread, it returns at once and the rest ends in the background. In `onReplaced` and
+  `onEnd` it waits for handlers as said above. These two run on the thread of a use of the lease, so make no
+  use under a lock that a handler takes when one of them closes the lease. `onEnd` does not hear a close.
 
 **In confined mode** nothing may block the module thread, so import `logos_sdk/kit/confinedlease`, which
 exports `kit/lease` and adds futures:

@@ -736,10 +736,14 @@ proc holdRenewal(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
     s.got.store(77)
     s.awaitGate()
 
+var
+  useOver, stopping, onHelper, mayRelease, stopped: Atomic[bool]
+  dropping, running: Atomic[bool] ## what a pause of the finals has seen
+  ofPause: tuple[services: ModuleServices, near: ptr MockRc, s: S]
+
 proc renewsNow(s: S) {.thread.} =
   must s.lease.renewNow().error.code == ecNotReady
-
-var stopping, onHelper, mayRelease, stopped: Atomic[bool]
+  useOver.store(true)
 
 proc holdReleases(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
   ## The first is the stop's, which is between two leases until a callback has closed the
@@ -756,7 +760,110 @@ proc stops(ctx: ptr LogosModuleContext) {.thread.} =
     kitDestroy(ctx, disposePlain)
   stopped.store(true)
 
+proc useBesideClosedSet(r: var Remote, t: var Thread[S]) =
+  ## A confined module has closed its set, and a use of a lease on a thread that is not the
+  ## module's is still at the Runtime. Nobody else holds that lease.
+  for flag in [addr useOver, addr dropping, addr running, addr mayRelease, addr stopped]:
+    flag[].store(false)
+  r.near.hookUser = r.s
+  {.cast(gcsafe).}:
+    ofPause = (r.services, r.near, r.s)
+  r.inst.run(
+    proc(s: S) {.nimcall, gcsafe, raises: [].} =
+      must s.set.close().isOk
+      {.cast(gcsafe).}:
+        let set = newRouteSet(ofPause.services).expect("a set")
+        discard leaseOn(set, ofPause.near, s, twoClocks = true)
+  )
+  check r.use() == 0
+  r.s.gate.store(false)
+  r.near.hook = holdRenewal
+  createThread(t, renewsNow, r.s)
+  let near = r.near
+  let s = r.s
+  check soon(s.got.load == 77)
+  r.inst.run(
+    proc(s: S) {.nimcall, gcsafe, raises: [].} =
+      must s.set.close().isOk
+  )
+  check soon(near.closes.load == 1)
+  for _ in 0 ..< 3:
+    r.inst.settle() # the answer of `close_route`
+
+proc endTheUse(what: cstring) {.nimcall, gcsafe, raises: [].} =
+  ## The use ends when the stop has found its lease.
+  if what == "run" and not running.exchange(true):
+    {.cast(gcsafe).}:
+      ofPause.s.gate.store(true)
+    must soon(useOver.load)
+
+proc holdTheDrop(what: cstring) {.nimcall, gcsafe, raises: [].} =
+  ## The use's thread frees its lease and has not taken it out of the list yet.
+  if what == "run":
+    running.store(true)
+  elif what == "drop" and not dropping.exchange(true):
+    discard eventually(
+      proc(): bool =
+        running.load,
+      100,
+    )
+
+proc holdTheClose(what: cstring) {.nimcall, gcsafe, raises: [].} =
+  if what == "drop" and not dropping.exchange(true):
+    must soon(mayRelease.load)
+
+proc closesSet(s: S) {.thread.} =
+  must s.set.close().isOk
+
 suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
+  test "a use may end while the stop ends its lease, whose set is closed":
+    var r = remote(confined = true)
+    var t: Thread[S]
+    r.useBesideClosedSet(t)
+    finalsPause = endTheUse
+    r.done()
+    joinThread(t)
+    finalsPause = nil
+    check running.load and useOver.load and failures.load == 0
+    check r.near.closes.load == 1 and r.near.handles[0].releases.load == 1
+
+  test "and the stop waits for a use that is freeing it":
+    var r = remote(confined = true)
+    var t: Thread[S]
+    r.useBesideClosedSet(t)
+    finalsPause = holdTheDrop
+    r.s.gate.store(true)
+    check soon(dropping.load)
+    r.done()
+    check not running.load
+    joinThread(t)
+    finalsPause = nil
+    check useOver.load and failures.load == 0
+    check r.near.closes.load == 1 and r.near.handles[0].releases.load == 1
+
+  test "the stop waits for a set's close beside it that takes its lease out":
+    var r = remote(confined = false)
+    r.ownSet()
+    for flag in [addr dropping, addr mayRelease, addr stopped]:
+      flag[].store(false)
+    finalsPause = holdTheClose
+    var t: Thread[S]
+    var stop: Thread[ptr LogosModuleContext]
+    createThread(t, closesSet, r.s)
+    check soon(dropping.load)
+    createThread(stop, stops, r.ctx)
+    check not eventually(
+      proc(): bool =
+        stopped.load,
+      60,
+    )
+    mayRelease.store(true)
+    joinThread(t)
+    joinThread(stop)
+    finalsPause = nil
+    check r.near.closes.load == 1 and r.near.handles[0].releases.load == 1
+    check failures.load == 0
+
   test "a use that is under way at the stop ends the lease's memory by itself":
     # A sanitizer sees whether it still asks the instance's registry.
     var r = remote(confined = false)

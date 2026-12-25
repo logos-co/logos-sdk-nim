@@ -2679,17 +2679,32 @@ proc guestForget(p: pointer) {.nimcall, gcsafe, raises: [].} =
   if not l.dispatch.confined:
     # The set's own registry goes with it.
     acquire(l.lock)
-    let r = l.registry
+    # Under the lock, for a stop beside this close ends the registry after `finalLease`.
+    dropFinal(l.registry, addr l.final)
     l.registry = nil
     release(l.lock)
-    dropFinal(r, addr l.final)
   l.forgetLease()
+
+proc leaseOf(f: ptr Final): RouteLease =
+  cast[RouteLease](cast[uint](f) - uint(offsetOf(RouteLeaseObj, final)))
+
+proc holdLease(f: ptr Final): bool {.nimcall, gcsafe, raises: [].} =
+  ## A reference for `finalLease`, while there is one yet. In a confined module the set's
+  ## goes with its close, and the last may be that of a use on a thread of the author's,
+  ## which the stop does not join. The answer to a `close_route` is none of those: once the
+  ## module's thread has ended it is dropped before it reaches the lease (`runDone`).
+  let l = leaseOf(f)
+  var n = l.refs.load(moRelaxed)
+  while n > 0:
+    if l.refs.compareExchange(n, n + 1, moRelaxed, moRelaxed):
+      return true
+  false
 
 proc finalLease(f: ptr Final) {.nimcall, gcsafe, raises: [].} =
   ## [ROUTE-LEASE R8] The module stops, its threads are joined, and something of the lease
-  ## is left: nobody closed it, or a call is still in flight. Not on the module thread.
-  let l = cast[RouteLease](cast[uint](f) - uint(offsetOf(RouteLeaseObj, final)))
-  l.ref1()
+  ## is left: nobody closed it, or a call or a use is still under way. After `holdLease`.
+  ## Not on the module thread.
+  let l = leaseOf(f)
   acquire(l.lock)
   l.moduleGone = true
   l.registry = nil # it goes next, and a use on another thread may outlive it
@@ -2781,6 +2796,7 @@ proc newLease*(
   acquire(leasesLock)
   discard liveLeases.insert(l)
   release(leasesLock)
+  l.final.hold = holdLease
   l.final.run = finalLease
   addFinal(registry, addr l.final)
   let held = set.addGuest(addr guestOps, l)

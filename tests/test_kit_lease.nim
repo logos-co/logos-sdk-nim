@@ -1160,9 +1160,13 @@ proc replaceOnce(w: Work) {.thread.} =
 proc endTheSubscription(w: Work) {.thread.} =
   kitEnter()
   {.cast(gcsafe).}:
-    # Not as the core does it, whose release of a handle waits for this callback: there the
-    # lease's own close waits for it too, although R12 says that it waits for none.
-    w.r.rc.last.endSubscriptions(ecNotAuthorised, waitedFor = false)
+    w.r.rc.last.endSubscriptions(ecNotAuthorised)
+
+proc closeLease(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    if w.lease.close().isOk:
+      w.served[] += 1
 
 proc closeSet(w: Work) {.thread.} =
   kitEnter()
@@ -1403,8 +1407,10 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
     check closed.load == 1
     check c.late.load == 0
 
-  test "a set's close waits for a callback on another thread, its lease's own does not":
-    # Whoever closes the set may go on to free what the callback uses (R12).
+  test "a set's close waits for each callback on another thread, its lease's own for handlers":
+    # Whoever closes the set may go on to free what the callback uses (R12). The lease's
+    # own close releases the handle, whose release waits for a subscription's handler
+    # [SPEC INTERFACE l.1472; G225], and for no hook.
     for ofSub in [false, true]:
       for leaseFirst in [false, true]:
         let r = rig()
@@ -1418,14 +1424,25 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
           r.seen.inSubEnd = held
         else:
           r.seen.inReplaced = held
-        var closed: Atomic[int]
-        var t, u: Thread[Work]
+        var closed, leaseClosed: Atomic[int]
+        var t, u, v: Thread[Work]
         createThread(
           t, if ofSub: endTheSubscription else: replaceOnce, Work(r: r, lease: r.lease)
         )
         check soon(r.seen.got.load == 1)
         if leaseFirst:
-          check r.lease.close().isOk
+          createThread(
+            v, closeLease, Work(r: r, lease: r.lease, served: addr leaseClosed)
+          )
+          if ofSub:
+            check not eventually(
+              proc(): bool =
+                {.cast(gcsafe).}:
+                  leaseClosed.load == 1,
+              60,
+            )
+          else:
+            check soon(leaseClosed.load == 1)
           check r.seen.got.load == 1
         createThread(u, closeSet, Work(r: r, served: addr closed))
         check not eventually(
@@ -1439,6 +1456,9 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
         check closed.load == 1
         check r.seen.got.load == 2
         joinThread(t)
+        if leaseFirst:
+          joinThread(v)
+          check leaseClosed.load == 1
 
   test "a close while it opens closes the new route too":
     let r = rig()
