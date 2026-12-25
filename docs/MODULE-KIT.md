@@ -378,7 +378,8 @@ and never gets a new admission by itself: connect again, make a new lease, and r
   the release has ended. What other threads do on the binding itself, without a set, must have returned
   before, and nothing uses the binding afterwards (INTERFACE l.3957, l.3960).
 - `connectRemote` waits up to 5 s for a release that still runs in the background, or it would get the
-  admission that the release is about to give up.
+  admission that the release is about to give up. It does not wait on a confined module's thread, nor inside
+  a callback: connect after `await releaseAsync(binding)` there, or when the callback has returned.
 - Under Mutual Runtime Enrollment there is no deadline: once the connection is lost each use fails with
   TRANSPORT_ERROR, and the lease goes on.
 
