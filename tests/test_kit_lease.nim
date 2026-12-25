@@ -372,15 +372,20 @@ suite "route lease: handles (ROUTE-LEASE R5)":
     r.done()
     check r.rc.closes.load == 1
 
-  test "a set closes its leases, and a use after that is refused":
+  test "a set closes its leases, and a use after that finds a closed one":
     let r = rig()
     let other = leaseOn(r.set, r.rc, newSeen(r.rc))
     check r.lease.read == 0
     check other.read == 1
     r.done()
     check r.rc.closes.load == 2
-    check r.lease.read == -ord(ecInvalidParams)
-    check r.lease.close().error.code == ecInvalidParams
+    check r.lease.read == NotReady
+    check r.lease.handle().error.code == ecNotReady
+    check r.lease.renewNow().error.code == ecNotReady
+    check r.lease.subscribe(MeterChangedEvent, seenEvent, user = r.seen).error.code ==
+      ecNotReady
+    check r.lease.leftMs.isNone and r.lease.isDone
+    check r.lease.close().isOk
     # The set's memory is gone: only an AddressSanitizer run sees a read of it.
     check newLease(r.set, rcSchema().root, Schema).error.code == ecInvalidParams
 

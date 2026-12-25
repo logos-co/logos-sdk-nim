@@ -295,12 +295,15 @@ let reading = lease.invoke(MeterReadRequest(channel: 1)) # may renew, or open a 
 let changes = ?lease.subscribe(MeterChangedEvent, onChanged, user = state)
 ```
 
-- **Making one.** `newLease(set, root, schema, access, provider, requestKey, onReplaced, onEnd, user, clock)`
-  takes what `openRoute` takes for one route, and asks the Runtime nothing: the route opens at the first
-  use. `requestKey` is for that open only. `clock` is for tests: a wall clock in Unix milliseconds and a
-  clock that is never set, of which the smaller rest counts (R3). The set holds the lease; `close(set)`
-  closes it, and it is not used after that: then nothing of `user` or of the clock is touched any more.
-  Do not `release` a lease's handle.
+- **Making one.** `newLease(set, root, schema, access, provider, requestKey, onReplaced, onEnd, user,
+  clock)` takes what `openRoute` takes for one route, and asks the Runtime nothing: the route opens at the
+  first use. `requestKey` is for that open only. One lease is for one contract: an interface that the
+  provider implements is a contract of its own, and takes a lease of its own (R1). `clock` is for tests: a
+  wall clock in Unix milliseconds and a clock that is never set, of which the smaller rest counts (R3). The
+  set holds the lease; `close(set)` closes it: then nothing of `user` or of the clock is touched any more,
+  and a use that comes too late answers NOT_READY. Do not keep the lease for one: a lease made later may
+  have its address. That close waits for a reading of the clock, so a clock closes nothing. Do not `release`
+  a lease's handle.
 - **Callbacks are `nimcall` procedures with a `user` pointer,** as `subscribe`'s are. A lease is shared
   memory of its own and works from any thread, under orc and refc. A closure, or a value of a refc heap,
   does not go into it.

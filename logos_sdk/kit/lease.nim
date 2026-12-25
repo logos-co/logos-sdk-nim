@@ -21,8 +21,9 @@
 ##
 ## **Threads and memory.** A lease may be used from any thread. It is shared memory of
 ## its own, with `nimcall` callbacks and a `user` pointer: no value of a collected heap
-## crosses a thread, so it works under refc. The set's `close` closes its leases; after
-## it a lease is not used again.
+## crosses a thread, so it works under refc. The set's `close` closes its leases, and a
+## use that comes too late is refused NOT_READY. Do not keep a lease for one: a lease made
+## later may have its address.
 ##
 ## **Callbacks** (R12) run after the lease's own work and never under its lock: on the
 ## module thread of a confined kit; else on the thread of the use that found them due,
@@ -441,7 +442,9 @@ proc leave(l: RouteLease) =
     freeLease(l)
 
 proc enter(l: RouteLease): Result[void, InvocationFailure] =
-  ## One use of the lease begins, which keeps its memory. Pair with `leave`.
+  ## One use of the lease begins, which keeps its memory. Pair with `leave`. A lease that
+  ## its set's close has forgotten is a closed one: a thread may lose the race with its
+  ## module's stop, and that is no misuse.
   if l.isNil:
     return err(emptyFailure())
   acquire(leasesLock)
@@ -450,10 +453,7 @@ proc enter(l: RouteLease): Result[void, InvocationFailure] =
     l.ref1()
   release(leasesLock)
   if not known:
-    writeDiagnostic(
-      "[logos-sdk] misuse: a route lease used after its route set's close"
-    )
-    return err(failure(ecInvalidParams, "the route lease's set is closed"))
+    return err(closedFailure())
   ok()
 
 proc free(n: ptr EventNode) =
@@ -2437,7 +2437,10 @@ proc close*(lease: RouteLease): Result[void, InvocationFailure] =
   ## handles: there, and on a confined module's thread, what cannot end at once ends in the
   ## background. Off the module thread, a callback that another thread has begun may still
   ## run when it returns. The set's `close` closes the lease too. A second close is OK.
-  ?lease.enter()
+  if lease.isNil:
+    return err(emptyFailure())
+  if lease.enter().isErr:
+    return ok() # its set has closed it
   lease.shut()
   lease.leave()
   ok()
