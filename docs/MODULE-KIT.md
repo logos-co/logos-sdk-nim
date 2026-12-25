@@ -338,7 +338,9 @@ let changes = ?lease.subscribe(MeterChangedEvent, onChanged, user = state)
   else on the thread of the use that found them due, or on a thread of the lease's where that one must not
   wait. In `onReplaced` a use of the lease gets the new handle and renews nothing. Each may close the lease,
   and `onReplaced` and `onEnd` may close the set. `close(set)` returns when none of them runs on another
-  thread, so what they use is yours again; from inside one it returns at once. `lease.close()` waits for none.
+  thread, so what they use is yours again; from inside one it returns at once. `lease.close()` waits for no
+  `onReplaced` and no `onEnd` of the lease. In a plain module it does wait for a subscription's handler, its
+  `onEnd` too, that runs on another thread. So hold no lock there that such a handler takes.
 - **Close each set that has a lease in `destroyModule`,** before you free what the callbacks and the clock use,
   or `release` the remote binding below it. Once `destroyModule` has returned, the lease calls none of them any
   more. In a plain module one that has begun goes on while your state is freed, and only that close waits for
