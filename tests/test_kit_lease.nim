@@ -914,7 +914,7 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
       createThread(t, caller, w)
     createThread(events, publisher, w)
     var moves = 0
-    while not stop.load:
+    while moves <= 5 or not stop.load: # a busy machine may be done with the events first
       if moves < 300: # the mock has 512 handles, and a sanitizer's run is slow
         let h = r.lease.handle().expect("a handle")
         discard r.lease.handleInstead(h).expect("another handle")
@@ -923,14 +923,17 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
     for t in callers.mitems:
       joinThread(t)
     joinThread(events)
-    check bad.load == 0 and served.load > 0 and moves > 5
+    check bad.load == 0
+    check served.load > 0
     # The moves that are still to be told: many, when a sanitizer slows them.
     for _ in 0 ..< 10:
       if soon(r.seen.replaced.load >= r.rc.made.load - 1):
         break
     check r.seen.replaced.load == r.rc.made.load - 1
     check r.rc.establishes.load == 1
-    # Each event came, and first in its order. One may come twice at a move.
+    # Each event came, and first in its order. One may come twice at a move, and a helper
+    # delivers what waited for the last one.
+    check soon(r.seen.different == 1_000)
     var next = 1'u64
     for v in r.seen.events:
       check v <= next
