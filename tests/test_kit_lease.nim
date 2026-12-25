@@ -520,7 +520,20 @@ proc publishRest(w: Work) {.thread.} =
       w.r.rc.publish(v)
       w.r.rc.sent += 1
 
-var slowSub: LeaseSubscription
+var slowSub = LeaseSubscription()
+var providerRuns, gaveUp: Atomic[bool]
+
+proc provide(w: Work) {.thread.} =
+  ## A run of the provider's thread, which answers a call only after it.
+  providerRuns.store(true)
+  w.publishRest()
+  providerRuns.store(false)
+
+const Kept = uint64(LeaseEventsKept)
+
+proc inOrder(s: ptr Seen, last: uint64): bool =
+  ## It heard 1 to `last`, each once.
+  s.events == toSeq(1'u64 .. last)
 
 proc different(s: ptr Seen): int =
   s.events.toHashSet.len
@@ -529,11 +542,6 @@ proc publishOne(w: Work) {.thread.} =
   kitEnter()
   {.cast(gcsafe).}:
     w.r.rc.handles[0].addr.deliver(1)
-
-proc closeOne(w: Work) {.thread.} =
-  kitEnter()
-  {.cast(gcsafe).}:
-    discard w.lease.close()
 
 suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
   test "stays on its handle across a renewal, and moves before the hook":
@@ -692,11 +700,12 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
       check r.rc.last.subscriptions == 0
       r.done()
 
-  test "a slow handler holds the sender back past a bound, and loses nothing [IMPL]":
-    # What a handler does while a sender waits: nothing, a close, an unsubscribe, or a
-    # call, which moves the subscription.
+  test "one event past the bound ends the subscription, and only that one (G339)":
+    # What the slow handler does after them: nothing, a close, an unsubscribe, or a call.
     for what in 0 .. 3:
       let r = rig()
+      let beside = newSeen(r.rc)
+      discard r.lease.listen(beside)
       {.cast(gcsafe).}:
         slowSub = r.lease.listen(r.seen)
       r.seen.endCode.store(what)
@@ -710,7 +719,7 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
           discard s.lease.close()
         of 2:
           {.cast(gcsafe).}:
-            discard slowSub.unsubscribe()
+            s.invalid.store(1 + ord(slowSub.unsubscribe().isOk))
         of 3:
           s.invalid.store(1 + ord(s.lease.invoke(MeterReadRequest(channel: 1)).isOk))
         else:
@@ -720,61 +729,236 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
       check soon(r.seen.got.load == 1)
       # Its events now come from another handle's thread, which the handler does not hold.
       r.replace()
-      check soon(r.rc.handles[1].addr.subscriptions == 1)
+      check soon(r.rc.handles[0].addr.subscriptions == 0)
       createThread(more, publishRest, Work(r: r))
-      check soon(r.rc.sent.load == LeaseEventsKept)
-      sleep(20)
-      check r.rc.sent.load == LeaseEventsKept # and waits with the next one
+      check soon(r.rc.sent.load == 2_000) # nothing holds the sender
+      check r.seen.count == 1 and r.seen.subEnded.load == 0
       r.seen.gate.store(true)
       joinThread(t)
       joinThread(more)
-      if what == 0:
-        check soon(r.seen.count == 2_001)
-        var inOrder = true
-        for i, v in r.seen.events:
-          inOrder = inOrder and v == uint64(i + 1)
-        check inOrder
-      elif what == 3:
-        # Both parts bring the events of the time in between.
-        check soon(r.seen.different == 2_001)
-        check r.seen.invalid.load == 2
+      if what in [0, 3]:
+        check soon(r.seen.subEnded.load == 1)
+        check r.seen.subEndCode.load == ord(ecModule)
+        check r.seen.inOrder(1 + Kept)
+        # The binding was asked to end it, and the lease and the other one go on.
+        check r.lease.read >= 0
+        r.rc.last.deliver(2_002)
+        check soon(beside.inOrder(2_002))
+        check beside.subEnded.load == 0
+        check r.rc.last.subscriptions == 1
+        check r.seen.count == 1 + LeaseEventsKept and r.seen.subEnded.load == 1
       else:
-        check r.seen.count == 1
+        check r.seen.count == 1 and r.seen.subEnded.load == 0
+      if what > 1:
+        check r.seen.invalid.load == 2
       r.done()
 
-  test "a sender that is held back goes on at a move or a close, with the handler still running":
-    for closes in [false, true]:
+  test "a handler may call the provider whose thread brings events past the bound":
+    # [SPEC INTERFACE l.1929-1931] A provider that publishes and answers on one thread: a
+    # call waits until its run of events is over.
+    for byHandle in [false, true]:
+      let r = rig()
+      discard r.lease.listen(r.seen)
+      providerRuns.store(false)
+      gaveUp.store(false)
+      r.seen.endCode.store(ord(byHandle))
+      r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+        s.got += 1
+        if s.got.load > 1:
+          return
+        s.awaitGate()
+        if s.endCode.load == 1:
+          let h = s.lease.handle()
+          s.invalid.store(
+            1 + ord(h.isOk and invoke(h.unsafeGet, MeterReadRequest(channel: 1)).isOk)
+          )
+        else:
+          s.invalid.store(1 + ord(s.lease.invoke(MeterReadRequest(channel: 1)).isOk))
+      r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+        if what == "unsubscribe" and rc.made.load == 2:
+          # During the move, so that a thread of the lease's has the handler.
+          rc.handles[0].addr.deliver(1)
+        elif what == "route":
+          gaveUp.store(
+            not eventually(
+              proc(): bool =
+                not providerRuns.load
+            )
+          )
+      r.replace()
+      check soon(r.seen.got.load == 1)
+      r.rc.sent.store(0)
+      var provider: Thread[Work]
+      createThread(provider, provide, Work(r: r))
+      check soon(providerRuns.load or r.rc.sent.load == 2_000)
+      r.seen.gate.store(true)
+      joinThread(provider)
+      check not gaveUp.load
+      check soon(r.seen.subEnded.load == 1)
+      check r.seen.subEndCode.load == ord(ecModule)
+      check r.seen.inOrder(1 + Kept)
+      check r.seen.invalid.load == 2
+      check r.rc.last.subscriptions == 0
+      r.rc.hook = nil
+      r.done()
+
+  test "each part has a bound of its own, so a move ends nothing":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      s.got += 1
+      if s.got.load == 1:
+        s.awaitGate()
+    var t: Thread[Work]
+    createThread(t, publishOne, Work(r: r))
+    check soon(r.seen.got.load == 1)
+    for v in 2'u64 .. Kept + 1:
+      r.rc.handles[0].addr.deliver(v)
+    r.replace()
+    check soon(r.rc.handles[0].addr.subscriptions == 0)
+    for v in Kept + 2 .. 2 * Kept + 1:
+      r.rc.handles[1].addr.deliver(v)
+    check r.seen.count == 1
+    r.seen.gate.store(true)
+    joinThread(t)
+    check soon(r.seen.count == int(2 * Kept) + 1)
+    check r.seen.inOrder(2 * Kept + 1)
+    check r.seen.subEnded.load == 0
+    check r.rc.handles[1].addr.subscriptions == 1
+    r.done()
+
+  test "past a part's bound during the move, nothing that came later is heard":
+    for ofOld in [true, false]:
+      let r = rig()
+      discard r.lease.listen(r.seen)
+      r.seen.endCode.store(ord(ofOld))
+      r.rc.hookUser = r.seen
+      r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+        # The old part is about to end: both bring events.
+        if what != "unsubscribe" or rc.handles[0].unsubscribes.load != 1 or
+            rc.handles[1].unsubscribes.load != 0:
+          return
+        let old = rc.handles[0].addr
+        let new = rc.handles[1].addr
+        if cast[ptr Seen](rc.hookUser).endCode.load == 1:
+          new.deliver(5_000)
+          for v in 1'u64 .. Kept + 5:
+            old.deliver(v)
+          new.deliver(5_001)
+        else:
+          for v in 11'u64 .. Kept + 15:
+            new.deliver(v)
+          for v in 1'u64 .. 10:
+            old.deliver(v) # these came in time
+      r.replace()
+      check soon(r.seen.subEnded.load == 1)
+      check r.seen.subEndCode.load == ord(ecModule)
+      check r.seen.inOrder(
+        if ofOld:
+          Kept
+        else:
+          Kept + 10
+      )
+      check r.rc.handles[0].addr.subscriptions == 0
+      check r.rc.handles[1].addr.subscriptions == 0
+      r.rc.hook = nil
+      r.done()
+
+  test "past the bound the end is told also when the part cannot be given up":
+    # The binding refuses, or the handle has ended meanwhile.
+    for refuses in [true, false]:
       let r = rig()
       discard r.lease.listen(r.seen)
       r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
         s.got += 1
         if s.got.load == 1:
           s.awaitGate()
-      var t, more, closer: Thread[Work]
+      var t: Thread[Work]
       createThread(t, publishOne, Work(r: r))
       check soon(r.seen.got.load == 1)
-      r.replace()
-      check soon(r.rc.handles[1].addr.subscriptions == 1)
-      createThread(more, publishRest, Work(r: r))
-      check soon(r.rc.sent.load == LeaseEventsKept)
-      sleep(20)
-      # Whoever ends its part waits for the sender, and the handler may wait for that one.
-      if closes:
-        createThread(closer, closeOne, Work(lease: r.lease))
-        check soon(r.rc.handles[1].releases.load == 1)
+      for v in 2'u64 .. Kept + 50:
+        r.rc.handles[0].addr.deliver(v)
+      if refuses:
+        r.rc.handles[0].unsubscribeCode.store(int32(ord(ecTransport)))
       else:
-        r.replace()
-        check soon(r.rc.handles[1].addr.subscriptions == 0)
+        r.rc.handles[0].addr.endHandle(ecTransport)
       r.seen.gate.store(true)
       joinThread(t)
-      joinThread(more)
-      if closes:
-        joinThread(closer)
-        check r.seen.count == 1
-      else:
-        # Both parts bring the events of the time in between.
-        check soon(r.seen.different == 2_001)
+      check soon(r.seen.subEnded.load == 1)
+      check r.seen.subEndCode.load == ord(ecModule)
+      check r.seen.inOrder(1 + Kept)
+      if refuses:
+        # It is still the binding's, whose events are dropped.
+        check r.rc.handles[0].unsubscribes.load == 1
+        check r.rc.handles[0].addr.subscriptions == 1
+        for v in 1'u64 .. 10:
+          r.rc.handles[0].addr.deliver(v)
+      # The lease goes on, and takes nothing of it along.
+      r.replace()
+      check r.rc.last.subscriptions == 0
+      check r.seen.count == int(Kept) + 1 and r.seen.subEnded.load == 1
       r.done()
+
+  test "a refused unsubscription, while the bound ends the subscription, frees nothing":
+    let r = rig()
+    let sub = r.lease.listen(r.seen)
+    r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      s.got += 1
+      if s.got.load == 1:
+        s.awaitGate()
+    var t: Thread[Work]
+    createThread(t, publishOne, Work(r: r))
+    check soon(r.seen.got.load == 1)
+    for v in 2'u64 .. Kept + 2:
+      r.rc.handles[0].addr.deliver(v)
+    r.rc.handles[0].unsubscribeCode.store(int32(ord(ecTransport)))
+    r.rc.hookUser = r.seen
+    r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      let seen = cast[ptr Seen](rc.hookUser)
+      if what == "unsubscribe" and not seen.gate.load:
+        seen.gate.store(true)
+        discard eventually(
+          proc(): bool =
+            seen.subEnded.load == 1
+        )
+    check sub.unsubscribe().error.code == ecTransport
+    joinThread(t)
+    check r.seen.subEnded.load == 1
+    check r.seen.subEndCode.load == ord(ecModule)
+    check r.seen.inOrder(1 + Kept)
+    check sub.unsubscribe().isOk
+    # The binding has kept the part. Only an AddressSanitizer run sees a use of what is gone.
+    r.rc.handles[0].addr.deliver(Kept + 3)
+    check r.seen.count == int(Kept) + 1
+    r.rc.hook = nil
+    r.done()
+
+  test "one that a move has ended may be unsubscribed while its events still wait":
+    let r = rig()
+    {.cast(gcsafe).}:
+      slowSub = r.lease.listen(r.seen)
+    r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      s.got += 1
+      if s.got.load == 1:
+        s.awaitGate()
+        {.cast(gcsafe).}:
+          s.invalid.store(1 + ord(slowSub.unsubscribe().isOk))
+    var t: Thread[Work]
+    createThread(t, publishOne, Work(r: r))
+    check soon(r.seen.got.load == 1)
+    r.rc.handles[0].addr.deliver(2)
+    r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      if what == "materialize":
+        rc.handles[rc.made.load].subscribeCode.store(int32(ord(ecMethodNotFound)))
+    r.replace()
+    check soon(r.rc.handles[0].addr.subscriptions == 0)
+    r.seen.gate.store(true)
+    joinThread(t)
+    check r.seen.invalid.load == 2
+    check r.seen.events == @[1'u64]
+    check r.seen.subEnded.load == 0
+    r.rc.hook = nil
+    r.done()
 
 # Callbacks -----------------------------------------------------------------------------
 

@@ -47,7 +47,7 @@ type
     index*: int
     route*: int
     code*: Atomic[int32] ## what its calls answer
-    subscribeCode*: Atomic[int32]
+    subscribeCode*, unsubscribeCode*: Atomic[int32]
     calls*, releases*, unsubscribes*: Atomic[int]
     lateUses*: Atomic[int] ## operations after its release
     lock: Lock
@@ -473,6 +473,8 @@ proc routeUnsubscribe(
   let h = handleOf(route)
   h.unsubscribes += 1
   h.rc.callHook("unsubscribe")
+  if h.unsubscribeCode.load != 0:
+    return fail(h.unsubscribeCode.load)
   h.rc.beginPublish()
   acquire(h.lock)
   for s in h.subs.mitems:

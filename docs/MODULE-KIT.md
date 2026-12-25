@@ -300,7 +300,6 @@ let changes = ?lease.subscribe(MeterChangedEvent, onChanged, user = state)
   use. `requestKey` is for that open only. `clock` is for tests: a wall clock in Unix milliseconds and a
   clock that is never set, of which the smaller rest counts (R3). The set holds the lease; `close(set)`
   closes it, and it is not used after that: then nothing of `user` or of the clock is touched any more.
-  That close waits for a reading of the clock, so a clock does not close the set.
   Do not `release` a lease's handle.
 - **Callbacks are `nimcall` procedures with a `user` pointer,** as `subscribe`'s are. A lease is shared
   memory of its own and works from any thread, under orc and refc. A closure, or a value of a refc heap,
@@ -319,10 +318,13 @@ let changes = ?lease.subscribe(MeterChangedEvent, onChanged, user = state)
   open a new route (R4). One renewal runs at a time, and serves every use that waits for it.
 - **Subscriptions.** `lease.subscribe(<Event>, onEvent, onEnd, onInvalid, user)` is one subscription for as
   long as the lease lives: at a new handle the lease moves it there, then calls `onReplaced`. Events that
-  wait for your handler move with it, in order. `onEnd` hears only the subscription's own end or the
-  lease's, never a handle's. `unsubscribe` it once. An event may come twice at a new handle, and nothing is
-  replayed: read the state again where that matters. What you subscribed on a handle yourself you move in
-  `onReplaced(old, new, reopened, user)`.
+  wait for your handler move with it, in order. In a plain module events wait while another thread runs the
+  handler, and no thread waits to bring one. When 1,024 wait, one more ends the subscription: the handler
+  gets those, then `onEnd` hears MODULE_ERROR (G339). At a new handle the count begins again, so up to 2,048
+  can wait after one move; past the bound of the old handle, nothing that the new one brought is heard.
+  `onEnd` hears only the subscription's own end or the lease's, never a handle's. `unsubscribe` it once. An
+  event may come twice at a new handle, and nothing is replayed: read the state again where that matters.
+  What you subscribed on a handle yourself you move in `onReplaced(old, new, reopened, user)`.
 - **A module that only listens** makes no calls, so nothing renews for it. Call `lease.renewIfDue()` about
   once a second, and act on its failure: it is the only sign that the lease has nothing for you.
   `lease.renewNow()` renews although nothing is due, for a provider that ends an admission without traffic.

@@ -331,7 +331,7 @@ Every kit defines `<module>StaticSymbols()`, and a test checks it names the same
 ## 8. Known Limits
 
 - Kit output is **PROVISIONAL** until the spec owner settles INTERFACE App A.3 and A.4.
-- **Route lease:** on a module thread the first `lease.handle()` always answers `NOT_READY`; a deadline longer than the route's validity is never met; a blocking call inside a handler of the lease's own route costs a renewal and a new handle each time; at a new handle the same event may come twice, and nothing is replayed. In a plain kit up to 1,024 events wait for a slow handler after a move; past that the delivering thread waits, as in the handler itself, but not while the handler is in a blocking call.
+- **Route lease:** on a module thread the first `lease.handle()` always answers `NOT_READY`; a deadline longer than the route's validity is never met; a blocking call inside a handler of the lease's own route costs a renewal and a new handle each time; at a new handle the same event may come twice, and nothing is replayed. In a plain kit up to 1,024 events of a subscription can wait while another thread runs its handler; one more ends the subscription with `MODULE_ERROR` after them (G339).
 - Confined mode: publisher queue 64 events / 1 MiB, delivery bound 1,024, destroy waits up to 2 s for cancelled handlers. Events and end reports are not delivered once destroy begins, and posts queued at destroy end are dropped. Inside a handler, operations on the same handle answer `NOT_READY`.
 - `openRoute` does not follow continuations through a `connect_remote` binding.
 - macOS rebuilds are not byte-reproducible: publish one canonical build.

@@ -33,8 +33,9 @@
 ##
 ## **A handler runs one event at a time,** across a move too. In a plain module an event
 ## that arrives while the subscription moves, or while another thread runs its handler,
-## is copied, and delivered next, in order. Past `LeaseEventsKept` of them the thread that
-## brings the next one waits.
+## is copied, and delivered next, in order. The thread that brings it never waits. One that
+## finds `LeaseEventsKept` of its part's waiting ends the subscription: the handler gets
+## what waits, then `onEnd` hears MODULE_ERROR (G339).
 
 {.push raises: [], gcsafe.}
 
@@ -54,10 +55,10 @@ const
     ## [ROUTE-LEASE R5; IMPL] How many replaced handles that have not ended a lease
     ## keeps.
   LeaseEventsKept* = 1024
-    ## [IMPL] In a plain module: how many events of one subscription wait for its handler
-    ## before the thread that delivers the next one waits too, as it would in the handler
-    ## itself. As many as a confined module's queue has. More of them wait while the
-    ## subscription moves, and while its handler makes a call that may block.
+    ## [DECISIONS G339; IMPL] In a plain module: how many events of one part of a
+    ## subscription wait for its handler, before one more ends the subscription. As many
+    ## as a confined module's queue has. What an earlier part had left is not counted, so
+    ## a move ends none.
   MaxGoneKept = 64
     ## [IMPL] How many released handles stay known, so that a late use of one is refused
     ## NOT_READY instead of as a misuse.
@@ -255,6 +256,8 @@ type
   EventQueue = object
     first, last: ptr EventNode
     n: int
+    earlier: int ## of these, at the front: what an earlier part had left
+    full: bool ## one past the bound was dropped, and so is each that comes after it
 
   MakePart = proc(
     s: ptr LeaseSubObj, h: RouteHandle
@@ -276,12 +279,11 @@ type
     onInvalid: LeaseInvalidProc
     user: pointer
     lock: Lock
-    idle: Cond
-      ## with `lock`: `running` or `moving` ended, or a thread that `queueEvent` holds may
-      ## go on
+    idle: Cond ## with `lock`: `running` or `moving` ended
     over: bool ## no handler begins any more
     leaving: bool ## an `unsubscribe` of it runs: it is not moved
     part: Subscription
+    given: bool ## `part` is given up at the binding, and what waits still runs
     on: RouteHandle ## `part`'s
     target: RouteHandle ## while it moves, the new part's
     tried: RouteHandle ## the last handle it was, or could not be, moved to
@@ -311,6 +313,7 @@ var
   leasesLock: Lock
   liveLeases: RawPtrSet
   liveLeaseSubs: RawPtrSet
+  keptSubs: RawPtrSet ## what `keep` keeps, for a leak check
   subFrames {.threadvar.}: ptr SubFrame
   tellFrames {.threadvar.}: ptr TellFrame
 
@@ -453,14 +456,17 @@ proc enter(l: RouteLease): Result[void, InvocationFailure] =
     return err(failure(ecInvalidParams, "the route lease's set is closed"))
   ok()
 
+proc free(n: ptr EventNode) =
+  secureZero(n, sizeof(EventNode) + n.len)
+  deallocShared(n)
+
 proc clear(q: var EventQueue) =
+  ## All but `full`.
   while q.first != nil:
     let n = q.first
     q.first = n.next
-    secureZero(n, sizeof(EventNode) + n.len)
-    deallocShared(n)
-  q.last = nil
-  q.n = 0
+    n.free()
+  q = EventQueue(full: q.full)
 
 proc unref(s: ptr LeaseSubObj) =
   if s.refs.fetchSub(1, moAcquireRelease) != 1:
@@ -478,6 +484,9 @@ proc keep(s: ptr LeaseSubObj) =
   ## A binding would not end one of its parts, and so still has this memory as that
   ## part's user data [SPEC INTERFACE l.1438-1439]: it is never freed.
   discard s.refs.fetchAdd(1, moRelaxed)
+  acquire(leasesLock)
+  discard keptSubs.insert(s)
+  release(leasesLock)
 
 # Time ------------------------------------------------------------------------------
 
@@ -1237,6 +1246,8 @@ proc take(q: var EventQueue): ptr EventNode =
     if q.first == nil:
       q.last = nil
     dec q.n
+    if q.earlier > 0:
+      dec q.earlier
 
 proc append(q: var EventQueue, more: var EventQueue) =
   if more.first == nil:
@@ -1247,6 +1258,7 @@ proc append(q: var EventQueue, more: var EventQueue) =
     q.last.next = more.first
   q.last = more.last
   q.n += more.n
+  q.full = more.full
   more = EventQueue()
 
 func bytesOf(n: ptr EventNode): ptr UncheckedArray[byte] =
@@ -1262,7 +1274,7 @@ proc pump(s: ptr LeaseSubObj) =
   ## subscription's own end. While it moves, what waits is the mover's.
   while true:
     var n: ptr EventNode = nil
-    var ends = false
+    var ends, gives = false
     acquire(s.lock)
     if s.over:
       s.queue.clear()
@@ -1271,6 +1283,8 @@ proc pump(s: ptr LeaseSubObj) =
       if n == nil and s.ending:
         s.over = true
         ends = true
+        gives = s.queue.full and not s.given and not s.leaving
+    let part = s.part
     if n == nil and not ends:
       s.running = false
       broadcast(s.idle)
@@ -1278,9 +1292,12 @@ proc pump(s: ptr LeaseSubObj) =
     if n != nil:
       s.inFrame:
         s.redeliver(s, n.bytesOf.toOpenArray(0, n.len - 1))
-      secureZero(n, sizeof(EventNode) + n.len)
-      deallocShared(n)
+      n.free()
     elif ends:
+      # Ended at the bound, so the binding still has the part. Whoever brought the event
+      # does not do this: it could wait for the handler.
+      if gives and retire(part).isErr:
+        s.keep()
       s.callEnd(s.endCode)
     else:
       return
@@ -1312,30 +1329,36 @@ proc handled*(s: ptr LeaseSubObj) =
   s.unref()
 
 proc queueEvent*(s: ptr LeaseSubObj, data: openArray[byte]) =
-  ## For `forward`, after `adWait`.
+  ## For `forward`, after `adWait`. [DECISIONS G339; SPEC INTERFACE l.1474-1475] It never
+  ## waits: the handler may be in a call to the module whose thread this is. An event past
+  ## the bound is dropped, and ends the subscription after what waits.
   let n = cast[ptr EventNode](allocShared0(sizeof(EventNode) + data.len))
   n.len = data.len
   if data.len > 0:
     copyMem(n.bytesOf, unsafeAddr data[0], data.len)
-  let own = s.insideSub
+  var kept = false
   acquire(s.lock)
-  while true:
-    let ofTarget = s.moving and s.target != nil and insideCallbackOf(s.target)
-    # Whoever ends or moves the subscription waits for this thread: also for one that
-    # brings an event of the new part, when the binding brings both parts' on one thread.
-    if s.queue.n + s.newer.n < LeaseEventsKept or own or s.over or s.ending or s.leaving or
-        s.moving:
-      if ofTarget:
-        s.newer.add n
-      else:
-        s.queue.add n
-      break
-    wait(s.idle, s.lock)
-  # Whoever it waited for may be done by now.
+  let ofTarget = s.moving and s.target != nil and insideCallbackOf(s.target)
+  let q =
+    if ofTarget:
+      addr s.newer
+    else:
+      addr s.queue
+  if s.over or q.full:
+    discard
+  elif q.n - q.earlier < LeaseEventsKept:
+    q[].add n
+    kept = true
+  else:
+    q.full = true
+    s.ending = true
+    s.endCode = ecModule
   let mine = not s.moving and not s.running
   if mine:
     s.running = true
   release(s.lock)
+  if not kept:
+    n.free()
   if mine:
     discard s.refs.fetchAdd(1, moRelaxed)
     s.pump()
@@ -1387,7 +1410,6 @@ proc partEnded(
     elif not s.ending:
       s.ending = true
       s.endCode = reason
-      broadcast(s.idle)
       if not s.confined and not s.moving and not s.running:
         s.running = true
         now = true
@@ -1437,7 +1459,10 @@ proc moved(s: ptr LeaseSubObj, onHelper: bool) =
   acquire(s.lock)
   s.moving = false
   s.target = nil
-  s.queue.append(s.newer)
+  if s.queue.full:
+    s.newer.clear() # they came after the one that was dropped
+  else:
+    s.queue.append(s.newer)
   let mine =
     not s.confined and not s.running and not s.over and
     (s.queue.first != nil or s.ending)
@@ -1475,7 +1500,6 @@ proc carryOne(s: ptr LeaseSubObj, to: RouteHandle, mayWait: bool): bool =
       release(s.lock)
       return false
     s.moving = true
-    broadcast(s.idle)
   s.tried = to
   s.target = to
   old = s.part
@@ -1488,10 +1512,10 @@ proc carryOne(s: ptr LeaseSubObj, to: RouteHandle, mayWait: bool): bool =
       if retire(old).isErr:
         s.keep()
       acquire(s.lock)
+      s.given = true
       if not s.ending:
         s.ending = true
         s.endCode = code
-        broadcast(s.idle)
       release(s.lock)
     s.moved(onHelper = mayWait)
     return true
@@ -1499,9 +1523,12 @@ proc carryOne(s: ptr LeaseSubObj, to: RouteHandle, mayWait: bool): bool =
     s.keep()
   acquire(s.lock)
   let gone = s.over or s.ending
-  if not gone:
+  if gone:
+    s.given = true
+  else:
     s.part = next.unsafeGet
     s.on = to
+    s.queue.earlier = s.queue.n
   release(s.lock)
   if gone:
     # Ended meanwhile, and so is the new part.
@@ -2204,6 +2231,7 @@ proc unsubscribe*(sub: LeaseSubscription): Result[void, InvocationFailure] =
   acquire(s.lock)
   let busy = s.leaving
   let part = s.part
+  let given = s.given
   let ends = not s.over
   let moves = s.moving
   if not busy and ends:
@@ -2220,11 +2248,14 @@ proc unsubscribe*(sub: LeaseSubscription): Result[void, InvocationFailure] =
       failure(ecNotReady, "another unsubscription of the same subscription is running")
     )
   elif ends and not moves:
-    result = unsubscribe(part)
+    if not given:
+      result = unsubscribe(part)
     acquire(s.lock)
     s.leaving = false
     if result.isOk:
       s.over = true
+    elif s.over and s.queue.full:
+      s.keep() # it ended meanwhile, and left the part to this one
     let on = s.on
     release(s.lock)
     if result.isErr:
