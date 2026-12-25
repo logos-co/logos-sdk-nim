@@ -6,7 +6,7 @@ import std/[atomics, os, osproc, strutils, typedthreads]
 import unittest2
 import logos_sdk_common/[cbor, hash, pins]
 import logos_sdk_common/iface/surface
-import logos_sdk_common/base/perthread
+import logos_sdk_common/base/[entry, perthread]
 import logos_sdk/codegen/rc_root
 import logos_sdk_common/contracts/rc_types
 import logos_sdk/codegen/nimgen
@@ -297,8 +297,7 @@ proc nimThreadBody() {.thread.} =
 
 proc cThreadBody() {.cdecl, gcsafe, raises: [].} =
   # As the module kit's entry points: register before the first allocation.
-  setupForeignThreadGc()
-  enterThread()
+  enterForeignThread()
   useTables()
   when not defined(gcDestructors):
     # Under refc a C thread releases itself (`base/perthread`).
@@ -346,8 +345,7 @@ proc chain(levels: int): RecursiveNode =
 
 proc deepCodecs() {.cdecl, gcsafe, raises: [].} =
   ## Each check that holds adds its bit to `deepChecks`.
-  setupForeignThreadGc()
-  enterThread()
+  enterForeignThread()
   block:
     let bytes = encode(chain(DefaultMaxDepth))
     if bytes.isOk:
