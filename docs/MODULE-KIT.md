@@ -279,7 +279,8 @@ The same file serves plain and confined modules.
   callback and completion then runs on the module thread, never on the delivering thread. At most 1024
   events wait for your handlers at once (`setDeliveryBound` lowers it). A delivery that finds the queue
   full ends its subscription, and `onEnd(MODULE_ERROR)` follows the events already queued (G339).
-  Use the set, its handles and its calls on the module thread only.
+  Use the set, its handles and its calls on the module thread only, its `close` too: a `release(binding)`
+  waits for a `close(set)` that runs, and on the module thread it would hold up what that one waits for.
 - A marked response (`_sensitive`) is erased once `onDone` returns: copy what you keep.
 
 ### Route leases
@@ -336,7 +337,8 @@ let changes = ?lease.subscribe(MeterChangedEvent, onChanged, user = state)
 - **Callbacks** run one at a time and never under the lease's lock: on the module thread in confined mode;
   else on the thread of the use that found them due, or on a thread of the lease's where that one must not
   wait. In `onReplaced` a use of the lease gets the new handle and renews nothing. Each may close the lease,
-  and `onReplaced` and `onEnd` may close the set.
+  and `onReplaced` and `onEnd` may close the set. `close(set)` returns when none of them runs on another
+  thread, so what they use is yours again; from inside one it returns at once. `lease.close()` waits for none.
 - **A call inside a handler of the lease's own route** is refused for that handle, and made on another one:
   each costs a renewal, a handle and a move. When the Runtime refuses the renewal, the call fails, and no
   second route is opened. Make the call after the handler; in confined mode `invokeAsync` does that for you.

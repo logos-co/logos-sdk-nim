@@ -25,6 +25,8 @@
 ##   leases and empties the set, which answers NOT_READY from then on. Its owner still
 ##   `close`s it.
 ## - A set holds the route leases made over it (`kit/lease`), and closes them first.
+## - In a confined kit a set is used on the module thread only, as its handles are
+##   (`consumert`), and is closed there.
 ## - `prepareRc(set, method, request, <Response>, onDone, …)` prepares one
 ##   Runtime Control method's asynchronous call, typed as a route's
 ##   `prepareInvoke` is: the set holds it, and `onDone` runs where a route's
@@ -516,8 +518,9 @@ proc close*(s: RouteSet, initFailed = false): Result[void, InvocationFailure] =
   ## or the end callback of its Runtime Control subscriptions. Nothing is released
   ## then, one diagnostic line says so, and `s` stays usable: `close` it again from
   ## outside. A lease's replacement hook and its end callback are outside: they may
-  ## close the set. NOT_READY too while another `close` runs, which this one does not
-  ## wait for; nothing is left to do then.
+  ## close the set. One that runs on another thread is waited for [ROUTE-LEASE R12].
+  ## NOT_READY too while another `close` runs, which this one does not wait for; nothing
+  ## is left to do then. In a confined kit, call it on the module thread.
   if s.isNil:
     return ok()
   proc refusal(what: string): InvocationFailure =
