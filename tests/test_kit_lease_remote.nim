@@ -603,6 +603,85 @@ proc foreignWorker(arg: pointer) {.cdecl, gcsafe, raises: [].} =
 proc foreignHost(w: ptr Worker) {.thread.} =
   must onFreshThread(foreignWorker, w) # which waits for it
 
+type Closes = object
+  s: S
+  release: bool
+  after: ptr Atomic[int] ## 1: the handler was over at the return; 2: it was not
+
+var ownSub: LeaseSubscription
+
+proc ends(w: Closes) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    if w.release:
+      discard release(bindingOf(w.s))
+    else:
+      discard w.s.set.close()
+  w.after[].store(if w.s.invalid.load == 2: 1 else: 2)
+
+proc leavesFirst(s: S) {.nimcall, gcsafe, raises: [].} =
+  ## A handler that is done with its subscription, and then goes on for a while.
+  {.cast(gcsafe).}:
+    must ownSub.unsubscribe().isOk
+    must ownSub.unsubscribe().isErr
+  s.invalid.store(1)
+  s.awaitGate()
+  s.invalid.store(2)
+
+suite "route lease of a plain module: who waits for a handler (ROUTE-LEASE R11, R12)":
+  test "that has ended its own subscription, on a thread of the lease's":
+    # The set's close and the release of its binding, whose owner then frees what the
+    # handler uses. The instance joins that thread only when it stops.
+    for release in [false, true]:
+      for inEnd in [false, true]:
+        for leaseFirst in [false, true]:
+          var r = remote(false)
+          let rc = if release: r.far else: r.near
+          let s = r.s
+          if not release:
+            check s.set.close().isOk
+            s.set = newRouteSet(r.services).expect("a set")
+          discard leaseOn(s.set, rc, s, twoClocks = true)
+          {.cast(gcsafe).}:
+            ownSub = s.lease.listen(s)
+          s.got.store(ord(inEnd))
+          if inEnd:
+            s.inSubEnd = leavesFirst
+          else:
+            s.inEvent = leavesFirst
+          rc.hookUser = s
+          rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+            # Both come while the subscription moves, so the lease's own thread has them.
+            if what != "unsubscribe" or rc.handles[0].unsubscribes.load != 1 or
+                rc.handles[1].unsubscribes.load != 0:
+              return
+            if cast[S](rc.hookUser).got.load == 1:
+              rc.handles[0].addr.endSubscriptions(ecNotAuthorised)
+            else:
+              rc.handles[0].addr.deliver(1)
+          let h = s.lease.handle().expect("a handle")
+          check s.lease.handleInstead(h).isOk
+          check soon(s.invalid.load == 1)
+          rc.hook = nil
+          if leaseFirst:
+            check s.lease.close().isOk
+          var after: Atomic[int]
+          var t: Thread[Closes]
+          createThread(t, ends, Closes(s: s, release: release, after: addr after))
+          check not eventually(
+            proc(): bool =
+              {.cast(gcsafe).}:
+                after.load != 0,
+            60,
+          )
+          s.gate.store(true)
+          joinThread(t)
+          check after.load == 1
+          s.gate.store(false)
+          if release:
+            check s.set.close().isOk
+          r.done()
+
 suite "route leases over a remote binding: threads":
   test "a lease for each thread over one set, one of them foreign, until the release":
     for round in 0 ..< 5:

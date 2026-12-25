@@ -1150,6 +1150,18 @@ proc oneCall(w: Work) {.thread.} =
     else:
       w.bad[] += 1
 
+proc replaceOnce(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    let h = w.lease.handle()
+    if h.isOk:
+      discard w.lease.handleInstead(h.get)
+
+proc endTheSubscription(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    w.r.rc.last.endSubscriptions(ecNotAuthorised)
+
 proc closeSet(w: Work) {.thread.} =
   kitEnter()
   {.cast(gcsafe).}:
@@ -1388,6 +1400,43 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
     joinThread(t)
     check closed.load == 1
     check c.late.load == 0
+
+  test "a set's close waits for a callback on another thread, its lease's own does not":
+    # Whoever closes the set may go on to free what the callback uses (R12).
+    for ofSub in [false, true]:
+      for leaseFirst in [false, true]:
+        let r = rig()
+        discard r.lease.listen(r.seen)
+        proc held(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+          s.got.store(1)
+          s.awaitGate()
+          s.got.store(2)
+
+        if ofSub:
+          r.seen.inSubEnd = held
+        else:
+          r.seen.inReplaced = held
+        var closed: Atomic[int]
+        var t, u: Thread[Work]
+        createThread(
+          t, if ofSub: endTheSubscription else: replaceOnce, Work(r: r, lease: r.lease)
+        )
+        check soon(r.seen.got.load == 1)
+        if leaseFirst:
+          check r.lease.close().isOk
+          check r.seen.got.load == 1
+        createThread(u, closeSet, Work(r: r, served: addr closed))
+        check not eventually(
+          proc(): bool =
+            {.cast(gcsafe).}:
+              closed.load == 1,
+          60,
+        )
+        r.seen.gate.store(true)
+        joinThread(u)
+        check closed.load == 1
+        check r.seen.got.load == 2
+        joinThread(t)
 
   test "a close while it opens closes the new route too":
     let r = rig()

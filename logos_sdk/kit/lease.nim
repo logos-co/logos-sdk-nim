@@ -294,6 +294,7 @@ type
     # A plain module's: its handlers run on the binding's threads.
     moving: bool ## events wait until the old part is ended
     running: bool ## a thread runs the handler, or the end callback
+    leaves: bool ## and that one unsubscribed it, so `unlinkSub` follows when it returns
     ending: bool ## its own end came: `endCode`, told after what waits
     endCode: ErrorCode
     queue: EventQueue ## in order
@@ -1272,12 +1273,31 @@ proc callEnd(s: ptr LeaseSubObj, code: ErrorCode) =
     s.inFrame:
       s.onEnd(LeaseSubscription(p: s), code, s.user)
 
+proc unlinkSub(l: RouteLease, s: ptr LeaseSubObj)
+
+proc rest(s: ptr LeaseSubObj): RouteLease =
+  ## Under `s.lock`: this thread is out of its handler. When that one unsubscribed `s`,
+  ## the result is the lease, held, for `unlinkRested`. Until here the lease has `s` in its
+  ## list, where its set's close finds the handler and waits for it.
+  s.running = false
+  broadcast(s.idle)
+  if s.leaves:
+    s.leaves = false
+    result = s.lease
+    result.ref1()
+
+proc unlinkRested(s: ptr LeaseSubObj, l: RouteLease) =
+  if l != nil:
+    l.unlinkSub(s)
+    l.leave()
+
 proc pump(s: ptr LeaseSubObj) =
   ## A plain module's: this thread has `running`, and runs what waits, then the
   ## subscription's own end. While it moves, what waits is the mover's.
   while true:
     var n: ptr EventNode = nil
     var ends, gives = false
+    var leaves: RouteLease = nil
     acquire(s.lock)
     if s.over:
       s.queue.clear()
@@ -1289,9 +1309,9 @@ proc pump(s: ptr LeaseSubObj) =
         gives = s.queue.full and not s.given and not s.leaving
     let part = s.part
     if n == nil and not ends:
-      s.running = false
-      broadcast(s.idle)
+      leaves = s.rest()
     release(s.lock)
+    s.unlinkRested(leaves)
     if n != nil:
       s.inFrame:
         s.redeliver(s, n.bytesOf.toOpenArray(0, n.len - 1))
@@ -1566,9 +1586,9 @@ proc finishSub(s: ptr LeaseSubObj, code: ErrorCode, mayWait: bool): bool =
     s.callEnd(code)
     if not s.confined:
       acquire(s.lock)
-      s.running = false
-      broadcast(s.idle)
+      let leaves = s.rest()
       release(s.lock)
+      s.unlinkRested(leaves)
   true
 
 type SubFilter = enum
@@ -2187,6 +2207,12 @@ proc subscribe*[E](
 proc runFree(task: ptr TaskNode, drop: bool) {.nimcall, gcsafe, raises: [].} =
   cast[ptr LeaseSubObj](cast[uint](task) - uint(offsetOf(LeaseSubObj, freeTask))).unref()
 
+proc forgetSub(s: ptr LeaseSubObj) =
+  ## Another `unsubscribe` of it is a misuse from now on.
+  acquire(leasesLock)
+  discard liveLeaseSubs.remove(s)
+  release(leasesLock)
+
 proc unlinkSub(l: RouteLease, s: ptr LeaseSubObj) =
   ## The consumer is done with it: the lease's reference goes.
   acquire(l.lock)
@@ -2202,9 +2228,7 @@ proc unlinkSub(l: RouteLease, s: ptr LeaseSubObj) =
   release(l.lock)
   if not mine:
     return
-  acquire(leasesLock)
-  discard liveLeaseSubs.remove(s)
-  release(leasesLock)
+  s.forgetSub()
   if s.confined:
     # Behind what its parts have queued for the module thread.
     s.freeTask.run = runFree
@@ -2273,12 +2297,21 @@ proc unsubscribe*(sub: LeaseSubscription): Result[void, InvocationFailure] =
       release(l.lock)
       l.tell(here = true)
   if result.isOk and not busy:
-    if not own and not s.confined:
+    var later = false
+    if not s.confined:
       acquire(s.lock)
-      while s.running or s.moving:
-        wait(s.idle, s.lock)
+      if own:
+        # The lease's list keeps it until the handler has returned.
+        later = s.running
+        s.leaves = later
+      else:
+        while s.running or s.moving:
+          wait(s.idle, s.lock)
       release(s.lock)
-    l.unlinkSub(s)
+    if later:
+      s.forgetSub()
+    else:
+      l.unlinkSub(s)
   s.unref()
   l.leave()
 
