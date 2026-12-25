@@ -274,13 +274,12 @@ proc codecWorker(seed: int) {.thread.} =
 
 {.compile: "support/cthread.c".}
 
-proc runCThread(
-  fn: proc() {.cdecl, gcsafe, raises: [].}
-): cint {.importc: "lcn_test_run_c_thread", cdecl.}
-
 proc runCThreadOn(
   fn: proc() {.cdecl, gcsafe, raises: [].}, stack: csize_t
 ): cint {.importc: "lcn_test_run_c_thread_on", cdecl.}
+
+proc runCThread(fn: proc() {.cdecl, gcsafe, raises: [].}): cint =
+  runCThreadOn(fn, 0) # 0: the default stack
 
 var released: Atomic[int]
 
