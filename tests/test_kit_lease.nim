@@ -6,6 +6,7 @@
 import std/[atomics, os, sequtils, sets, typedthreads]
 import unittest2
 import logos_sdk/codegen/[consumert, kitrt]
+import logos_sdk/kit/remotereg
 import ./support/leaseseen
 
 const Renewed = Validity - 5_000 + 1
@@ -1174,6 +1175,26 @@ proc closeSet(w: Work) {.thread.} =
     if w.r.set.close().isOk:
       w.served[] += 1
 
+proc askLeft(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    if w.lease.leftMs.isSome:
+      w.served[] += 1
+
+proc renewNow(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    discard w.lease.renewNow()
+
+var pauses: tuple[entering, go: Atomic[bool], freed: Atomic[int]]
+  ## What a pause has seen: a use before it takes its reference, and how often a last
+  ## reference went.
+
+proc reset(p: var typeof(pauses)) =
+  p.entering.store(false)
+  p.go.store(false)
+  p.freed.store(0)
+
 suite "route lease: threads (ROUTE-LEASE R8) [G348]":
   test "one renewal serves every use that waits for it":
     let r = rig()
@@ -1406,6 +1427,54 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
     joinThread(t)
     check closed.load == 1
     check c.late.load == 0
+
+  test "a use beside its set's close has the lease, or finds a closed one":
+    # The use has seen that the set still has the lease, and the set gives it up then.
+    let r = rig()
+    check r.lease.read == 0
+    pauses.reset()
+    finalsPause = proc(what: cstring) {.nimcall, gcsafe, raises: [].} =
+      if what == "enter" and not pauses.entering.exchange(true):
+        discard soon(pauses.freed.load > 0)
+      elif what == "last":
+        pauses.freed += 1
+    var closed, served: Atomic[int]
+    var t, u: Thread[Work]
+    createThread(t, askLeft, Work(r: r, lease: r.lease, served: addr served))
+    check soon(pauses.entering.load)
+    createThread(u, closeSet, Work(r: r, lease: r.lease, served: addr closed))
+    joinThread(t)
+    joinThread(u)
+    finalsPause = nil
+    check closed.load == 1 and served.load == 0
+    check pauses.freed.load == 1
+    check r.rc.handles[0].releases.load == 1
+
+  test "an unsubscribe beside the end of its lease's last use finds nothing":
+    let r = rig()
+    let sub = r.lease.listen(r.seen)
+    pauses.reset()
+    r.rc.hookUser = r.seen
+    r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      if what == "renew_route":
+        let s = cast[ptr Seen](rc.hookUser)
+        s.got.store(77)
+        s.awaitGate()
+    finalsPause = proc(what: cstring) {.nimcall, gcsafe, raises: [].} =
+      if what == "last" and pauses.freed.fetchAdd(1) == 0:
+        discard soon(pauses.go.load)
+    var t: Thread[Work]
+    createThread(t, renewNow, Work(r: r, lease: r.lease))
+    check soon(r.seen.got.load == 77)
+    check r.set.close().isOk
+    r.seen.gate.store(true)
+    check soon(pauses.freed.load == 1)
+    let a = sub.unsubscribe()
+    check a.isErr and a.error.code == ecInvalidParams
+    check pauses.freed.load == 1
+    pauses.go.store(true)
+    joinThread(t)
+    finalsPause = nil
 
   test "a set's close waits for each callback on another thread, its lease's own for handlers":
     # Whoever closes the set may go on to free what the callback uses (R12). The lease's

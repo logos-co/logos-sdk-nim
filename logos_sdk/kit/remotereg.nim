@@ -347,9 +347,11 @@ proc startHelper*(
 when defined(lcnTestHooks):
   var finalsPause*: proc(what: cstring) {.nimcall, gcsafe, raises: [].}
     ## Test hook, for what must not meet: "run" before `endRegistry` runs a final, "drop"
-    ## before `dropFinal` takes one out. Not under the registry's lock.
+    ## before `dropFinal` takes one out. Not under the registry's lock. Two are in
+    ## `kit/lease`: "enter" before a use takes its reference, under the leases' lock, and
+    ## "last" when the last reference has gone.
 
-template pauseAt(what: static cstring) =
+template pauseAt*(what: static cstring) =
   when defined(lcnTestHooks):
     {.cast(gcsafe).}:
       if finalsPause != nil:

@@ -790,6 +790,10 @@ proc useBesideClosedSet(r: var Remote, t: var Thread[S]) =
   for _ in 0 ..< 3:
     r.inst.settle() # the answer of `close_route`
 
+var
+  frees: Atomic[int] ## how often the last reference of a lease went
+  carried: LeaseSubscription
+
 proc endTheUse(what: cstring) {.nimcall, gcsafe, raises: [].} =
   ## The use ends when the stop has found its lease.
   if what == "run" and not running.exchange(true):
@@ -863,6 +867,42 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     finalsPause = nil
     check r.near.closes.load == 1 and r.near.handles[0].releases.load == 1
     check failures.load == 0
+
+  test "a subscription that was refused, but not ended at the binding, is not known":
+    # The admission ends while it is made. Its memory stays, since the binding still has
+    # it, and the lease's does not.
+    var r = remote(confined = false)
+    discard leaseOn(r.s.set, r.far, r.s, twoClocks = true)
+    check r.use() == 0
+    r.far.handles[0].unsubscribeCode.store(int32(ord(ecModule)))
+    r.far.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      if what == "subscribe":
+        rc.handles[0].addr.deliver(1, valid = false)
+        rc.wall.store(T0 + Admission)
+        must cast[S](rc.hookUser).lease.handle().isErr
+    let made = r.s.lease.subscribe(
+      MeterChangedEvent,
+      seenEvent,
+      onInvalid = proc(
+          sub: LeaseSubscription, reason: string, user: pointer
+      ) {.nimcall, gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          carried = sub,
+      user = r.s,
+    )
+    check made.isErr and made.error.code == ecNotAuthorised
+    check r.far.handles[0].unsubscribes.load == 1
+    frees.store(0)
+    finalsPause = proc(what: cstring) {.nimcall, gcsafe, raises: [].} =
+      if what == "last":
+        frees += 1
+    check r.s.set.close().isOk
+    check soon(frees.load == 1)
+    let a = carried.unsubscribe()
+    check a.isErr and a.error.code == ecInvalidParams
+    finalsPause = nil
+    r.s.set = newRouteSet(r.binding).expect("a set") # for `done`
+    r.done()
 
   test "a use that is under way at the stop ends the lease's memory by itself":
     # A sanitizer sees whether it still asks the instance's registry.

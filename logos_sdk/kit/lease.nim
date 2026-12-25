@@ -407,11 +407,22 @@ func blockingRefused(): InvocationFailure =
 # References ------------------------------------------------------------------------
 
 proc ref1(l: RouteLease) =
+  ## For a caller that has a reference, or runs what the set's close waits for.
   discard l.refs.fetchAdd(1, moRelaxed)
+
+proc tryRef(l: RouteLease): bool =
+  ## For any other: only while there is one yet. Under a lock that the freeing thread
+  ## takes first, so the memory is there.
+  var n = l.refs.load(moRelaxed)
+  while n > 0:
+    if l.refs.compareExchange(n, n + 1, moRelaxed, moRelaxed):
+      return true
+  false
 
 proc unref(s: ptr LeaseSubObj)
 
 proc freeLease(l: RouteLease) =
+  pauseAt("last")
   acquire(leasesLock)
   discard liveLeases.remove(l)
   release(leasesLock)
@@ -453,11 +464,12 @@ proc enter(l: RouteLease): Result[void, InvocationFailure] =
   if l.isNil:
     return err(emptyFailure())
   acquire(leasesLock)
-  let known = liveLeases.contains(l) and not l.forgotten.load
-  if known:
-    l.ref1()
+  var held = liveLeases.contains(l) and not l.forgotten.load
+  if held:
+    pauseAt("enter")
+    held = l.tryRef # the set's may have gone since
   release(leasesLock)
-  if not known:
+  if not held:
     return err(closedFailure())
   ok()
 
@@ -484,6 +496,12 @@ proc unref(s: ptr LeaseSubObj) =
   deinitCond(s.idle)
   deinitLock(s.lock)
   deallocShared(s)
+
+proc forgetSub(s: ptr LeaseSubObj) =
+  ## Another `unsubscribe` of it is a misuse from now on.
+  acquire(leasesLock)
+  discard liveLeaseSubs.remove(s)
+  release(leasesLock)
 
 proc keep(s: ptr LeaseSubObj) =
   ## A binding would not end one of its parts, and so still has this memory as that
@@ -2196,6 +2214,8 @@ proc subscribeCarried*(
     release(s.lock)
     if part.isOk and unsubscribe(part.unsafeGet).isErr:
       s.keep()
+    # A callback may have shown it to the consumer, and it may outlive the lease.
+    s.forgetSub()
     s.unref()
     s.unref()
     l.leave()
@@ -2233,12 +2253,6 @@ proc subscribe*[E](
 proc runFree(task: ptr TaskNode, drop: bool) {.nimcall, gcsafe, raises: [].} =
   cast[ptr LeaseSubObj](cast[uint](task) - uint(offsetOf(LeaseSubObj, freeTask))).unref()
 
-proc forgetSub(s: ptr LeaseSubObj) =
-  ## Another `unsubscribe` of it is a misuse from now on.
-  acquire(leasesLock)
-  discard liveLeaseSubs.remove(s)
-  release(leasesLock)
-
 proc unlinkSub(l: RouteLease, s: ptr LeaseSubObj) =
   ## The consumer is done with it: the lease's reference goes.
   acquire(l.lock)
@@ -2271,15 +2285,18 @@ proc unsubscribe*(sub: LeaseSubscription): Result[void, InvocationFailure] =
   if s.isNil:
     return err(failure(ecInvalidParams, "a null subscription"))
   acquire(leasesLock)
+  # While it is known, the lease has its reference to it, and the lease's memory is there.
   let known = liveLeaseSubs.contains(s)
-  if known:
+  let held = known and s.lease.tryRef
+  if held:
     discard s.refs.fetchAdd(1, moRelaxed)
-    s.lease.ref1()
   release(leasesLock)
-  if not known:
-    writeDiagnostic(
-      "[logos-sdk] misuse: unsubscribe of an already unsubscribed LeaseSubscription, or after its route set's close"
-    )
+  if not held:
+    # No misuse while the lease's last use on another thread is just freeing it.
+    if not known:
+      writeDiagnostic(
+        "[logos-sdk] misuse: unsubscribe of an already unsubscribed LeaseSubscription, or after its route set's close"
+      )
     return
       err(failure(ecInvalidParams, "subscription already unsubscribed or released"))
   let l = s.lease
@@ -2693,12 +2710,7 @@ proc holdLease(f: ptr Final): bool {.nimcall, gcsafe, raises: [].} =
   ## goes with its close, and the last may be that of a use on a thread of the author's,
   ## which the stop does not join. The answer to a `close_route` is none of those: once the
   ## module's thread has ended it is dropped before it reaches the lease (`runDone`).
-  let l = leaseOf(f)
-  var n = l.refs.load(moRelaxed)
-  while n > 0:
-    if l.refs.compareExchange(n, n + 1, moRelaxed, moRelaxed):
-      return true
-  false
+  leaseOf(f).tryRef
 
 proc finalLease(f: ptr Final) {.nimcall, gcsafe, raises: [].} =
   ## [ROUTE-LEASE R8] The module stops, its threads are joined, and something of the lease

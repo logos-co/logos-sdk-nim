@@ -89,7 +89,8 @@ type
       ## `hook`
       ## before a call is answered (its name), a handle made ("materialize"), a route's
       ## call answered ("route"), a subscription ended by its consumer ("unsubscribe"), a
-      ## handle released ("route release"), and the binding released ("release")
+      ## handle released ("route release"), and the binding released ("release"); after a
+      ## subscription is made ("subscribe")
     hookUser*: pointer
     sent*: Atomic[int] ## for a test that publishes
     late*: Atomic[int] ## operations after the binding's release
@@ -465,6 +466,7 @@ proc routeSubscribe(
       s = MockSub(id: h.lastSub, handler: handler, user: user)
       break
   release(h.lock)
+  h.rc.callHook("subscribe")
   LogosResult()
 
 proc routeUnsubscribe(
@@ -550,10 +552,14 @@ proc subscriptions*(h: ptr MockHandle): int =
       inc result
   release(h.lock)
 
-proc deliver*(h: ptr MockHandle, value: uint64) =
+proc deliver*(h: ptr MockHandle, value: uint64, valid = true) =
   ## An event to each subscription, on this thread, as the binding delivers one.
   kitEnter()
-  let bytes = encode(MeterChangedEvent(value: value)).valueOr(@[])
+  let bytes =
+    if valid:
+      encode(MeterChangedEvent(value: value)).valueOr(@[])
+    else:
+      @[0xff'u8]
   acquire(h.lock)
   let subs = h.subs
   release(h.lock)
