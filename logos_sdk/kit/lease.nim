@@ -35,8 +35,8 @@
 ## **A handler runs one event at a time,** across a move too. In a plain module an event
 ## that arrives while the subscription moves, or while another thread runs its handler,
 ## is copied, and delivered next, in order. The thread that brings it never waits. One that
-## finds `LeaseEventsKept` of its part's waiting ends the subscription: the handler gets
-## what waits, then `onEnd` hears MODULE_ERROR (G339).
+## finds `LeaseEventsKept` of its part's waiting, or twice that of all parts together, ends
+## the subscription: the handler gets what waits, then `onEnd` hears MODULE_ERROR (G339).
 
 {.push raises: [], gcsafe.}
 
@@ -59,7 +59,10 @@ const
     ## [DECISIONS G339; IMPL] In a plain module: how many events of one part of a
     ## subscription wait for its handler, before one more ends the subscription. As many
     ## as a confined module's queue has. What an earlier part had left is not counted, so
-    ## a move ends none.
+    ## a move alone ends none. All that waits, of whichever part, stays within
+    ## `PartsAtBound` times that, or a handler that does not return would hold ever more
+    ## events with each move.
+  PartsAtBound = 2
   MaxGoneKept = 64
     ## [IMPL] How many released handles stay known, so that a late use of one is refused
     ## NOT_READY instead of as a misuse.
@@ -1331,7 +1334,8 @@ proc handled*(s: ptr LeaseSubObj) =
 proc queueEvent*(s: ptr LeaseSubObj, data: openArray[byte]) =
   ## For `forward`, after `adWait`. [DECISIONS G339; SPEC INTERFACE l.1474-1475] It never
   ## waits: the handler may be in a call to the module whose thread this is. An event past
-  ## the bound is dropped, and ends the subscription after what waits.
+  ## the bound is dropped, and ends the subscription after what waits, unless it has ended
+  ## during this move: that end came first, and keeps its code.
   let n = cast[ptr EventNode](allocShared0(sizeof(EventNode) + data.len))
   n.len = data.len
   if data.len > 0:
@@ -1346,13 +1350,15 @@ proc queueEvent*(s: ptr LeaseSubObj, data: openArray[byte]) =
       addr s.queue
   if s.over or q.full:
     discard
-  elif q.n - q.earlier < LeaseEventsKept:
+  elif q.n - q.earlier < LeaseEventsKept and
+      s.queue.n + s.newer.n < PartsAtBound * LeaseEventsKept:
     q[].add n
     kept = true
   else:
     q.full = true
-    s.ending = true
-    s.endCode = ecModule
+    if not s.ending:
+      s.ending = true
+      s.endCode = ecModule
   let mine = not s.moving and not s.running
   if mine:
     s.running = true

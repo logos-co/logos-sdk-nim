@@ -323,8 +323,9 @@ let changes = ?lease.subscribe(MeterChangedEvent, onChanged, user = state)
   long as the lease lives: at a new handle the lease moves it there, then calls `onReplaced`. Events that
   wait for your handler move with it, in order. In a plain module events wait while another thread runs the
   handler, and no thread waits to bring one. When 1,024 wait, one more ends the subscription: the handler
-  gets those, then `onEnd` hears MODULE_ERROR (G339). At a new handle the count begins again, so up to 2,048
-  can wait after one move; past the bound of the old handle, nothing that the new one brought is heard.
+  gets those, then `onEnd` hears MODULE_ERROR (G339). At a new handle the count begins again, but never more
+  than 2,048 wait, however many handles brought them: past that it ends in the same way. Past the bound of the
+  old handle, nothing that the new one brought is heard. An end that came first keeps its code.
   `onEnd` hears only the subscription's own end or the lease's, never a handle's. `unsubscribe` it once. An
   event may come twice at a new handle, and nothing is replayed: read the state again where that matters.
   What you subscribed on a handle yourself you move in `onReplaced(old, new, reopened, user)`.

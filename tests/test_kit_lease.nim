@@ -832,6 +832,95 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
     check r.rc.handles[1].addr.subscriptions == 1
     r.done()
 
+  test "while one handler call is held, all parts together have one limit (G1412)":
+    # `late`: the event past it comes from the old part, when the new one has some too.
+    const Each = 600'u64 # for each handle: under its own bound
+    for late in [false, true]:
+      let r = rig()
+      discard r.lease.listen(r.seen)
+      r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+        s.got += 1
+        if s.got.load == 2:
+          s.awaitGate()
+      r.rc.handles[0].addr.deliver(1)
+      # Held on a thread of the lease's own, which no handle's end waits for.
+      r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+        if what == "unsubscribe" and rc.handles[0].unsubscribes.load == 1 and
+            rc.handles[1].unsubscribes.load == 0:
+          rc.handles[0].addr.deliver(2)
+      r.replace()
+      r.rc.hook = nil
+      check soon(r.seen.got.load == 2)
+      proc move(r: Rig) =
+        ## Behind the use, on another thread of the lease's, as the handler is held.
+        let old = r.rc.last
+        r.replace()
+        check soon(old.subscriptions == 0)
+
+      var sent = 2'u64
+      proc deliver(r: Rig, sent: var uint64, count: uint64) =
+        for _ in 1'u64 .. count:
+          inc sent
+          r.rc.last.deliver(sent)
+
+      for _ in 1 .. 3:
+        r.deliver(sent, Each)
+        r.move()
+      if late:
+        # 1,800 wait. Each part brings 200 during the move: 248 fit, the old one's first.
+        r.rc.hookUser = r.seen
+        r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+          if what != "unsubscribe" or rc.handles[4].unsubscribes.load != 1 or
+              rc.handles[5].unsubscribes.load != 0:
+            return
+          for v in 2_003'u64 .. 2_202:
+            rc.handles[5].addr.deliver(v)
+          for v in 1_803'u64 .. 2_002:
+            rc.handles[4].addr.deliver(v)
+        r.move()
+        r.rc.hook = nil
+      else:
+        r.deliver(sent, Each)
+        r.move()
+      check r.seen.count == 2 and r.seen.subEnded.load == 0
+      r.seen.gate.store(true)
+      check soon(r.seen.subEnded.load == 1)
+      check r.seen.subEndCode.load == ord(ecModule)
+      check r.seen.inOrder(
+        if late:
+          1_802'u64 + 48
+        else:
+          2 + 2 * Kept
+      )
+      r.replace()
+      check r.rc.last.subscriptions == 0
+      check r.seen.subEnded.load == 1
+      r.done()
+
+  test "an end that comes first during a move keeps its code":
+    for ofOld in [true, false]:
+      let r = rig()
+      discard r.lease.listen(r.seen)
+      r.seen.endCode.store(ord(ofOld))
+      r.rc.hookUser = r.seen
+      r.rc.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+        # Then the other part passes its bound.
+        if what != "unsubscribe" or rc.handles[0].unsubscribes.load != 1 or
+            rc.handles[1].unsubscribes.load != 0:
+          return
+        let ofOld = cast[ptr Seen](rc.hookUser).endCode.load == 1
+        rc.handles[if ofOld: 0 else: 1].addr.endSubscriptions(ecNotAuthorised)
+        for v in 1'u64 .. Kept + 5:
+          rc.handles[if ofOld: 1 else: 0].addr.deliver(v)
+      r.replace()
+      check soon(r.seen.subEnded.load == 1)
+      check r.seen.subEndCode.load == ord(ecNotAuthorised)
+      check r.seen.inOrder(Kept)
+      r.rc.hook = nil
+      check r.rc.handles[0].addr.subscriptions == 0
+      check r.rc.handles[1].addr.subscriptions == 0
+      r.done()
+
   test "past a part's bound during the move, nothing that came later is heard":
     for ofOld in [true, false]:
       let r = rig()
