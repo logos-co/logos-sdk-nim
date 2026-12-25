@@ -721,7 +721,95 @@ proc holdHandle(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
       heldClock.reading.store(true)
       must soon(heldClock.freed.load)
 
+proc ownSet(r: var Remote) =
+  ## A lease over the module's own binding, with a handle, in a set that nobody closes.
+  check r.s.set.close().isOk
+  r.s.gate.store(false)
+  r.near.hookUser = r.s
+  discard
+    leaseOn(newRouteSet(r.services).expect("a set"), r.near, r.s, twoClocks = true)
+  check r.use() == 0
+
+proc holdRenewal(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+  if what == "renew_route":
+    let s = cast[S](rc.hookUser)
+    s.got.store(77)
+    s.awaitGate()
+
+proc renewsNow(s: S) {.thread.} =
+  must s.lease.renewNow().error.code == ecNotReady
+
+var stopping, onHelper, mayRelease, stopped: Atomic[bool]
+
+proc holdReleases(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+  ## The first is the stop's, which is between two leases until a callback has closed the
+  ## second one. The next is that lease's own, on its thread.
+  if what != "route release":
+    return
+  if not stopping.exchange(true):
+    must soon(cast[S](rc.hookUser).got.load == 77)
+  elif not onHelper.exchange(true):
+    must soon(mayRelease.load)
+
+proc stops(ctx: ptr LogosModuleContext) {.thread.} =
+  {.cast(gcsafe).}:
+    kitDestroy(ctx, disposePlain)
+  stopped.store(true)
+
 suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
+  test "a use that is under way at the stop ends the lease's memory by itself":
+    # A sanitizer sees whether it still asks the instance's registry.
+    var r = remote(confined = false)
+    r.ownSet()
+    r.near.hook = holdRenewal
+    var t: Thread[S]
+    createThread(t, renewsNow, r.s)
+    check soon(r.s.got.load == 77)
+    r.done()
+    r.s.gate.store(true)
+    joinThread(t)
+    check r.near.closes.load == 1 and r.near.handles[0].releases.load == 1
+    check r.s.lease.isDone and failures.load == 0
+
+  test "the stop waits for a thread that a use beside it has started":
+    var r = remote(confined = false)
+    r.ownSet()
+    for flag in [addr stopping, addr onHelper, addr mayRelease, addr stopped]:
+      flag[].store(false)
+    r.s.inSubEnd = proc(s: S) {.nimcall, gcsafe, raises: [].} =
+      s.invalid += 1
+      must soon(stopping.load)
+      # Its handle may not be released in here, so a thread of the lease's does it.
+      must s.lease.close().isOk
+      s.got.store(77)
+      s.awaitGate()
+    discard r.s.lease.listen(r.s)
+    # The one made last is ended first.
+    let other = newLease(
+        r.s.set, rcSchema().root, Schema, clock = clockOf(r.near, true)
+      )
+      .expect("a lease")
+    check other.handle().isOk
+    r.near.hook = holdReleases
+    var t: Thread[ptr MockHandle]
+    var stop: Thread[ptr LogosModuleContext]
+    createThread(t, endOwn, addr r.near.handles[0])
+    check soon(r.s.invalid.load == 1)
+    createThread(stop, stops, r.ctx)
+    check soon(onHelper.load)
+    r.s.gate.store(true)
+    joinThread(t)
+    check not eventually(
+      proc(): bool =
+        stopped.load,
+      60,
+    )
+    mayRelease.store(true)
+    joinThread(stop)
+    check r.near.closes.load == 2 and r.near.late.load == 0 and failures.load == 0
+    for k in 0 ..< 2:
+      check r.near.handles[k].releases.load == 1
+
   test "no end begins after a plain module's own destroy":
     var r = remote(confined = false)
     r.open()

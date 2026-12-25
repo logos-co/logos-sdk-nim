@@ -252,8 +252,9 @@ proc gateOf*(s: RouteSet): ptr Gate =
 
 proc registryOf*(s: RouteSet): pointer =
   ## For `kit/lease`: the registry of the instance the set belongs to. A set that was
-  ## made from a binding alone gets one of its own, unless it has a dispatcher: then
-  ## nothing here knows of the module's stop, and the result is nil.
+  ## made from a binding alone gets one of its own, which the module's stop does not
+  ## reach: only the set's close ends it. With a dispatcher it gets none, and the result
+  ## is nil.
   acquire(s.lock)
   if s.registry == nil and not s.dispatch.confined:
     s.registry = newRegistry()

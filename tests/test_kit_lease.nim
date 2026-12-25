@@ -1160,7 +1160,9 @@ proc replaceOnce(w: Work) {.thread.} =
 proc endTheSubscription(w: Work) {.thread.} =
   kitEnter()
   {.cast(gcsafe).}:
-    w.r.rc.last.endSubscriptions(ecNotAuthorised)
+    # Not as the core does it, whose release of a handle waits for this callback: there the
+    # lease's own close waits for it too, although R12 says that it waits for none.
+    w.r.rc.last.endSubscriptions(ecNotAuthorised, waitedFor = false)
 
 proc closeSet(w: Work) {.thread.} =
   kitEnter()

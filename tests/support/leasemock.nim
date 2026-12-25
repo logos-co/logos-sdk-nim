@@ -583,9 +583,12 @@ proc endHandle*(h: ptr MockHandle, reason: ErrorCode) =
   release(h.lock)
   h.endFn(CErrorCode(ord(reason)), h.endUser)
 
-proc endSubscriptions*(h: ptr MockHandle, reason: ErrorCode) =
-  ## Each subscription's own end.
+proc endSubscriptions*(h: ptr MockHandle, reason: ErrorCode, waitedFor = true) =
+  ## Each subscription's own end. The handle's release waits for the callback, whose
+  ## state is valid only until then [SPEC INTERFACE l.1472], as the core's does (G225).
   kitEnter()
+  if waitedFor:
+    h.rc.beginPublish()
   acquire(h.lock)
   let subs = h.subs
   for s in h.subs.mitems:
@@ -594,6 +597,8 @@ proc endSubscriptions*(h: ptr MockHandle, reason: ErrorCode) =
   for s in subs:
     if s.id != 0:
       h.subEndFn(s.id, CErrorCode(ord(reason)), h.subEndUser)
+  if waitedFor:
+    h.rc.endPublish()
 
 # The Runtime Control binding --------------------------------------------------------------
 

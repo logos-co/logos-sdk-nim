@@ -407,6 +407,9 @@ proc endRegistry*(r: pointer) =
       break
     dropFinal(r, f)
     f.run(f)
+  # Those that a use on another thread started until its lease ended here. No lease can
+  # start one now.
+  discard joinHelpers(r)
   var g = reg.gates
   while g != nil:
     let nextGate = g.next

@@ -202,11 +202,11 @@ type
 
     lock: Lock
     changed: Cond ## with `lock`: whatever a wait below asks for
-    registry: pointer
+    registry: pointer ## nil once it may go: it is used under this lock
     onReplaced: LeaseReplacedProc ## these two until the close or the end takes them
     onEnd: LeaseEndProc
     closed: bool
-    moduleGone: bool ## its own destroy has run: nothing of the consumer's is called
+    moduleGone: bool ## its own destroy has run: no hook, no end, no given clock
     isOver: bool ## R11: ended with its remote binding
     over: ErrorCode ## and what every use answers from then on
     tells: bool ## the binding's release has still to tell the consumer
@@ -496,9 +496,8 @@ proc keep(s: ptr LeaseSubObj) =
 # Time ------------------------------------------------------------------------------
 
 proc mayCallLocked(l: RouteLease): bool =
-  ## [ROUTE-LEASE R11, R12] Nothing of the consumer's begins once the module's own destroy
-  ## has run: a hook, an end, a clock. The registry is there: `finalLease` comes before its
-  ## end, and `guestForget` takes it out.
+  ## [ROUTE-LEASE R11, R12] No hook, no end and no reading of a given clock begins once the
+  ## module's own destroy has run. A handler of events may, until the set is closed.
   if not l.moduleGone:
     l.moduleGone = moduleGone(l.registry)
   not l.moduleGone
@@ -506,6 +505,16 @@ proc mayCallLocked(l: RouteLease): bool =
 proc mayCall(l: RouteLease): bool =
   acquire(l.lock)
   result = l.mayCallLocked
+  release(l.lock)
+
+proc runOnHelper(
+    l: RouteLease, run: proc(arg: pointer) {.nimcall, gcsafe, raises: [].}, arg: pointer
+): bool =
+  ## [ROUTE-LEASE R8] On a thread of the lease's. False when none could be started, or the
+  ## registry has gone. Under the lock, for whoever ends the registry takes it out there
+  ## first: this thread may be in a use that the module's stop did not wait for.
+  acquire(l.lock)
+  result = startHelper(l.registry, run, arg)
   release(l.lock)
 
 proc now(l: RouteLease): LeaseTime =
@@ -1094,7 +1103,7 @@ proc runStep(task: ptr TaskNode, drop: bool) =
   of ldOpen:
     l.startCall()
   of ldMake:
-    if not startHelper(l.registry, makeOnHelper, l):
+    if not l.runOnHelper(makeOnHelper, l):
       # Never on this thread instead, which is the module's.
       l.settle(
         Result[RouteHandle, InvocationFailure].err(
@@ -1190,7 +1199,7 @@ proc letGo(l: RouteLease, list: var HandleList) =
     l.dropTask.counted = false
     l.dropTask.duringDestroy = true
     afterOperations(l.dispatch, addr l.dropTask)
-  elif not startHelper(l.registry, dropOnHelper, l):
+  elif not l.runOnHelper(dropOnHelper, l):
     # The set's close has them still.
     acquire(l.lock)
     l.dropPosted = false
@@ -1518,7 +1527,7 @@ proc moved(s: ptr LeaseSubObj, onHelper: bool) =
   if not mine:
     return
   discard s.refs.fetchAdd(1, moRelaxed)
-  if onHelper or not startHelper(s.lease.registry, pumpOnHelper, s):
+  if onHelper or not s.lease.runOnHelper(pumpOnHelper, s):
     pumpOnHelper(s)
 
 proc carryOne(s: ptr LeaseSubObj, to: RouteHandle, mayWait: bool): bool =
@@ -1746,7 +1755,7 @@ proc runTells(l: RouteLease, mayWait: bool) =
       l.ref1()
       if l.dispatch.confined:
         l.postTell()
-      elif not startHelper(l.registry, tellOnHelper, l):
+      elif not l.runOnHelper(tellOnHelper, l):
         tellOnHelper(l)
       return
   l.sweep()
@@ -1792,7 +1801,7 @@ proc tell(l: RouteLease, here: bool) =
   l.ref1()
   if l.dispatch.confined:
     l.postTell()
-  elif not startHelper(l.registry, tellOnHelper, l):
+  elif not l.runOnHelper(tellOnHelper, l):
     # The next use tells it.
     acquire(l.lock)
     l.tellPosted = false
@@ -2398,7 +2407,7 @@ proc closeByName(l: RouteLease, route: string) =
   c.route.put(route)
   l.ref1()
   if not confined:
-    if not startHelper(l.registry, closeOnHelper, c):
+    if not l.runOnHelper(closeOnHelper, c):
       freeCloseCall(c)
       l.closeAnswered()
       l.leave()
@@ -2682,7 +2691,8 @@ proc finalLease(f: ptr Final) {.nimcall, gcsafe, raises: [].} =
   let l = cast[RouteLease](cast[uint](f) - uint(offsetOf(RouteLeaseObj, final)))
   l.ref1()
   acquire(l.lock)
-  l.moduleGone = true # it asks the registry no more, which goes next
+  l.moduleGone = true
+  l.registry = nil # it goes next, and a use on another thread may outlive it
   release(l.lock)
   l.shut()
   let c = l.takeCall()
