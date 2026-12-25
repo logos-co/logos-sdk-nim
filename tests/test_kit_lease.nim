@@ -381,7 +381,8 @@ suite "route lease: handles (ROUTE-LEASE R5)":
     check r.rc.closes.load == 2
     check r.lease.read == -ord(ecInvalidParams)
     check r.lease.close().error.code == ecInvalidParams
-    check newLease(r.set, rcSchema().root, Schema).isErr
+    # The set's memory is gone: only an AddressSanitizer run sees a read of it.
+    check newLease(r.set, rcSchema().root, Schema).error.code == ecInvalidParams
 
 # Retries -------------------------------------------------------------------------------
 

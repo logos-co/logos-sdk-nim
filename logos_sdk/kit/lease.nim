@@ -2587,8 +2587,7 @@ proc newLease*(
   ## [ROUTE-LEASE R1] A lease on one route to the contract `root`, as `openRoute` would
   ## open it, which `set` holds from now on. It asks the Runtime nothing yet: the first use
   ## opens the route. `requestKey` is for that open only; every later one has a fresh key.
-  if set.isNil:
-    return err(failure(ecInvalidParams, "a null route set"))
+  ?set.admitsLease
   if schema.len == 0:
     return err(failure(ecInvalidParams, "an empty schema"))
   let registry = set.registryOf

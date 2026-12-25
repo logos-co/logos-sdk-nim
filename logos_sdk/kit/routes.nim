@@ -254,13 +254,17 @@ proc registryOf*(s: RouteSet): pointer =
   result = s.registry
   release(s.lock)
 
+proc admitsLease*(s: RouteSet): Result[void, InvocationFailure] =
+  ## For `kit/lease`: whether the set may be asked for what a new lease needs of it.
+  if s.isNil:
+    return err(failure(ecInvalidParams, "a null route set"))
+  s.usable("a route lease")
+
 proc addGuest*(
     s: RouteSet, ops: ptr GuestOps, lease: pointer
 ): Result[void, InvocationFailure] =
   ## For `kit/lease`: the set holds the lease from now on, and closes it.
-  if s.isNil:
-    return err(failure(ecInvalidParams, "a null route set"))
-  ?s.usable("a route lease")
+  ?s.admitsLease
   let g = cast[ptr Guest](allocShared0(sizeof(Guest)))
   g.ops = ops
   g.lease = lease
