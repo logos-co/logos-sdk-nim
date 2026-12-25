@@ -738,7 +738,7 @@ proc holdRenewal(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
 
 var
   useOver, stopping, onHelper, mayRelease, stopped: Atomic[bool]
-  dropping, running: Atomic[bool] ## what a pause of the finals has seen
+  dropping, running, waits, ran: Atomic[bool] ## what a pause of the finals has seen
   ofPause: tuple[services: ModuleServices, near: ptr MockRc, s: S]
 
 proc renewsNow(s: S) {.thread.} =
@@ -763,7 +763,9 @@ proc stops(ctx: ptr LogosModuleContext) {.thread.} =
 proc useBesideClosedSet(r: var Remote, t: var Thread[S]) =
   ## A confined module has closed its set, and a use of a lease on a thread that is not the
   ## module's is still at the Runtime. Nobody else holds that lease.
-  for flag in [addr useOver, addr dropping, addr running, addr mayRelease, addr stopped]:
+  for flag in [
+    addr useOver, addr dropping, addr running, addr waits, addr mayRelease, addr stopped
+  ]:
     flag[].store(false)
   r.near.hookUser = r.s
   {.cast(gcsafe).}:
@@ -809,6 +811,10 @@ proc holdTheDrop(what: cstring) {.nimcall, gcsafe, raises: [].} =
   ## A thread that takes its lease out of the list has not done it yet.
   if what == "run":
     running.store(true)
+  elif what == "wait":
+    waits.store(true)
+  elif what == "ran":
+    ran.store(true)
   elif what == "drop" and not dropping.exchange(true):
     must soon(mayRelease.load)
 
@@ -840,11 +846,7 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     check soon(dropping.load)
     var stop: Thread[ptr Instance]
     createThread(stop, stopsInstance, addr r.inst)
-    check not eventually(
-      proc(): bool =
-        stopped.load or running.load,
-      60,
-    )
+    check soon(waits.load) and not running.load and not stopped.load
     mayRelease.store(true)
     joinThread(t)
     joinThread(stop)
@@ -857,7 +859,7 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
   test "the stop waits for a set's close beside it that takes its lease out":
     var r = remote(confined = false)
     r.ownSet()
-    for flag in [addr dropping, addr mayRelease, addr stopped]:
+    for flag in [addr dropping, addr running, addr ran, addr mayRelease, addr stopped]:
       flag[].store(false)
     finalsPause = holdTheDrop
     var t: Thread[S]
@@ -865,10 +867,11 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     createThread(t, closesSet, r.s)
     check soon(dropping.load)
     createThread(stop, stops, r.ctx)
+    check soon(running.load)
     check not eventually(
       proc(): bool =
-        stopped.load,
-      60,
+        ran.load or stopped.load,
+      400, # a Runtime call of the stop takes 80 under a sanitizer
     )
     mayRelease.store(true)
     joinThread(t)
@@ -971,7 +974,7 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     # the others. The handler gives its subscription up, which needs the lease once more.
     var r = remote(confined = false)
     r.ownSet()
-    for flag in [addr dropping, addr running, addr mayRelease, addr stopped]:
+    for flag in [addr dropping, addr running, addr ran, addr stopped]:
       flag[].store(false)
     frees.store(0)
     r.s.inEvent = proc(s: S) {.nimcall, gcsafe, raises: [].} =
@@ -990,6 +993,8 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
       elif what == "run" and not running.exchange(true):
         {.cast(gcsafe).}:
           must soon(ofPause.s.got.load == 77)
+      elif what == "ran":
+        ran.store(true)
     ofPause = (r.services, r.near, r.s)
     var t: Thread[S]
     var stop: Thread[ptr LogosModuleContext]
@@ -997,9 +1002,10 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     check soon(dropping.load)
     createThread(stop, stops, r.ctx)
     joinThread(t)
+    check soon(ran.load) and frees.load == 0
     check not eventually(
       proc(): bool =
-        stopped.load or frees.load > 0,
+        stopped.load,
       60,
     )
     r.s.gate.store(true)

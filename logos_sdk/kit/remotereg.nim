@@ -346,8 +346,9 @@ proc startHelper*(
 
 when defined(lcnTestHooks):
   var finalsPause*: proc(what: cstring) {.nimcall, gcsafe, raises: [].}
-    ## Test hook, for what must not meet: "run" before `endRegistry` runs a final, "drop"
-    ## before `dropFinal` takes one out. Not under the registry's lock. Two are in
+    ## Test hook, for what must not meet: "run" before `endRegistry` runs a final and
+    ## "ran" after it, "wait" before it waits for one that another thread is freeing (this
+    ## one under the registry's lock), "drop" before `dropFinal` takes one out. Two are in
     ## `kit/lease`: "enter" before a use takes its reference, under the leases' lock, and
     ## "last" when the last reference has gone.
 
@@ -432,6 +433,7 @@ proc endRegistry*(r: pointer) =
     var f = reg.finals
     while f != nil and not f.hold(f):
       # A use on another thread was its last, and frees it: it needs the registry for that.
+      pauseAt("wait")
       wait(reg.dropped, reg.lock)
       f = reg.finals
     if f != nil:
@@ -441,6 +443,7 @@ proc endRegistry*(r: pointer) =
       break
     pauseAt("run")
     f.run(f)
+    pauseAt("ran")
   # Those that a use on another thread started until its lease ended here. No lease can
   # start one now.
   discard joinHelpers(r)
