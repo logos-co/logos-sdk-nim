@@ -85,7 +85,7 @@ type
     establishes*, renews*, closes*, materializing*, releases*, connects*: Atomic[int]
     manual*: Atomic[bool]
       ## prepared Runtime Control calls wait for `finish`; else they complete in `submit`
-    hook*: MockHook
+    hookFn: Atomic[pointer] ## `hook`
       ## before a call is answered (its name), a handle made ("materialize"), a route's
       ## call answered ("route"), a subscription ended by its consumer ("unsubscribe"), a
       ## handle released ("route release"), and the binding released ("release")
@@ -103,6 +103,15 @@ type
     prepared*: Atomic[int]
     peer*: ptr MockRc ## what `connect_remote` gives a binding to
     admissionUntil*: uint64 ## of that binding, 0: none
+
+proc `hook=`*(rc: ptr MockRc, fn: MockHook) =
+  ## Also while threads use the mock. `hookUser` goes before it.
+  rc.hookFn.store(cast[pointer](fn))
+
+proc callHook(rc: ptr MockRc, what: string) =
+  let fn = cast[MockHook](rc.hookFn.load)
+  if fn != nil:
+    fn(rc, what)
 
 func hex(route: int): string =
   "route-" & $route
@@ -217,9 +226,7 @@ proc renewed(rc: ptr MockRc, route: int): LogosNSRuntimeControlRenewRouteRespons
 
 proc answer(rc: ptr MockRc, name: string, params: openArray[byte]): (int32, seq[byte]) =
   ## The answer to a Runtime Control call now.
-  let hook = rc.hook
-  if hook != nil:
-    hook(rc, name)
+  rc.callHook(name)
   acquire(rc.lock)
   defer:
     release(rc.lock)
@@ -389,8 +396,7 @@ proc routeCall(
 ): LogosResult {.cdecl, gcsafe, raises: [].} =
   let h = handleOf(route)
   h.calls += 1
-  if h.rc.hook != nil:
-    h.rc.hook(h.rc, "route")
+  h.rc.callHook("route")
   let code = h.code.load
   if code != 0:
     return fail(code)
@@ -427,8 +433,7 @@ proc routeUnsubscribe(
 ): LogosResult {.cdecl, gcsafe, raises: [].} =
   let h = handleOf(route)
   h.unsubscribes += 1
-  if h.rc.hook != nil:
-    h.rc.hook(h.rc, "unsubscribe")
+  h.rc.callHook("unsubscribe")
   h.rc.beginPublish()
   acquire(h.lock)
   for s in h.subs.mitems:
@@ -442,8 +447,7 @@ proc routeRelease(route: ptr LogosRouteHandle) {.cdecl, gcsafe, raises: [].} =
   let h = cast[ptr MockHandle](route.state)
   if h.rc.releases.load > 0:
     h.rc.late += 1
-  if h.rc.hook != nil:
-    h.rc.hook(h.rc, "route release")
+  h.rc.callHook("route release")
   # Its subscriptions end with it, and it waits for the events under way [SPEC INTERFACE
   # l.1434].
   h.rc.beginPublish()
@@ -602,8 +606,7 @@ proc rcMaterialize(
 ): LogosResult {.cdecl, gcsafe, raises: [].} =
   let rc = rcOf(binding)
   rc.materializing += 1
-  if rc.hook != nil:
-    rc.hook(rc, "materialize")
+  rc.callHook("materialize")
   if rc.materializeCode.load != 0:
     return fail(rc.materializeCode.load)
   acquire(rc.lock)
@@ -637,8 +640,7 @@ proc rcConnectRemote(
 
 proc rcRelease(binding: ptr LogosRuntimeControlBinding) {.cdecl, gcsafe, raises: [].} =
   let rc = cast[ptr MockRc](binding.state)
-  if rc.hook != nil:
-    rc.hook(rc, "release")
+  rc.callHook("release")
   rc.releases += 1
 
 proc rcPrepare(

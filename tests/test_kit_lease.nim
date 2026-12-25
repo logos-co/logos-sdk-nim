@@ -915,14 +915,19 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
     createThread(events, publisher, w)
     var moves = 0
     while not stop.load:
-      let h = r.lease.handle().expect("a handle")
-      discard r.lease.handleInstead(h).expect("another handle")
-      inc moves
+      if moves < 300: # the mock has 512 handles, and a sanitizer's run is slow
+        let h = r.lease.handle().expect("a handle")
+        discard r.lease.handleInstead(h).expect("another handle")
+        inc moves
       sleep(2)
     for t in callers.mitems:
       joinThread(t)
     joinThread(events)
     check bad.load == 0 and served.load > 0 and moves > 5
+    # The moves that are still to be told: many, when a sanitizer slows them.
+    for _ in 0 ..< 10:
+      if soon(r.seen.replaced.load >= r.rc.made.load - 1):
+        break
     check r.seen.replaced.load == r.rc.made.load - 1
     check r.rc.establishes.load == 1
     # Each event came, and first in its order. One may come twice at a move.
