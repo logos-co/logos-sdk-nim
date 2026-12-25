@@ -31,6 +31,8 @@ type
 
 var
   madeServices: ModuleServices ## of the instance that is being made
+  atDestroy: tuple[own, after: Step, seen: ptr Seen]
+    ## in the module's own destroy, and right after it
   failures*: Atomic[int]
 
 template must*(cond: untyped) =
@@ -51,10 +53,15 @@ proc create(
   Result[pointer, InvocationFailure].ok(cast[pointer](1))
 
 proc disposed(p: pointer): FutureBase {.nimcall, gcsafe, raises: [].} =
+  {.cast(gcsafe).}:
+    if atDestroy.own != nil:
+      atDestroy.own(atDestroy.seen)
   nil
 
 proc released(p: pointer) {.nimcall, gcsafe, raises: [].} =
-  discard
+  {.cast(gcsafe).}:
+    if atDestroy.after != nil:
+      atDestroy.after(atDestroy.seen)
 
 proc newInstance*(rc: ptr MockRc): Instance =
   var inp = kitruntime.input()
@@ -65,7 +72,10 @@ proc newInstance*(rc: ptr MockRc): Instance =
     result.services = madeServices
   result.seen = newSeen(rc)
 
-proc destroy*(i: var Instance) =
+proc destroy*(i: var Instance, own: Step = nil, after: Step = nil) =
+  ## `own` is the module's own destroy; `after` runs as the kit lets go of the module.
+  {.cast(gcsafe).}:
+    atDestroy = (own, after, i.seen)
   confinedDestroy(i.ctx, disposed, released)
   i.ctx = nil
 

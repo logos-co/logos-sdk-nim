@@ -877,6 +877,8 @@ proc destroyTask(job: ptr ConfinedJob) {.async: (raises: []).} =
       ctx.disposing = nil
       GC_unref(f)
   ctx.disposed = true
+  # For the clock that a lease was given, which other threads read.
+  endModule(ctx.services.remoteRegistry)
   if instance != nil:
     a.release(instance)
   var outcome = Result[void, InvocationFailure].ok()

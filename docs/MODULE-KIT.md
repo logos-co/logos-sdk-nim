@@ -339,6 +339,11 @@ let changes = ?lease.subscribe(MeterChangedEvent, onChanged, user = state)
   wait. In `onReplaced` a use of the lease gets the new handle and renews nothing. Each may close the lease,
   and `onReplaced` and `onEnd` may close the set. `close(set)` returns when none of them runs on another
   thread, so what they use is yours again; from inside one it returns at once. `lease.close()` waits for none.
+- **Close each set that has a lease in `destroyModule`,** before you free what the callbacks and the clock use,
+  or `release` the remote binding below it. Once `destroyModule` has returned, the lease calls none of them any
+  more. In a plain module one that has begun goes on while your state is freed, and only that close waits for
+  it. Handlers of events may begin until the set is closed. In a confined module only a reading of the clock
+  can run beside `destroyModule`.
 - **A call inside a handler of the lease's own route** is refused for that handle, and made on another one:
   each costs a renewal, a handle and a move. When the Runtime refuses the renewal, the call fails, and no
   second route is opened. Make the call after the handler; in confined mode `invokeAsync` does that for you.

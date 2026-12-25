@@ -8,6 +8,7 @@ import std/[atomics, os, typedthreads]
 import unittest2
 import chronos/[asyncloop, timer]
 import logos_sdk/codegen/[confinedrt, consumert, kitrt]
+import logos_sdk/kit/remotereg
 import logos_sdk_common/testing/[freshthread, kitruntime]
 import ./support/leaseinstance
 
@@ -31,6 +32,7 @@ type
 
 var
   plainServices: ModuleServices
+  plainOwn: tuple[fn: Step, seen: S] ## for a plain module's own destroy
   bindings: array[2, RemoteBinding] ## for the callbacks: the last one made
 
 template soon(cond: untyped): bool =
@@ -48,7 +50,9 @@ proc createPlain(
   ok(cast[pointer](1))
 
 proc disposePlain(p: pointer) {.nimcall, gcsafe.} =
-  discard
+  {.cast(gcsafe).}:
+    if plainOwn.fn != nil:
+      plainOwn.fn(plainOwn.seen)
 
 proc noteFar(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
   if what == "close_route" or what == "release":
@@ -131,11 +135,13 @@ proc open(r: Remote) =
 proc asked(r: Remote): int =
   r.far.renews.load + r.far.establishes.load
 
-proc done(r: var Remote) =
-  ## The instance's stop: whatever is left ends, once, and last the binding.
+proc done(r: var Remote, own: Step = nil) =
+  ## The instance's stop: whatever is left ends, once, and last the binding. `own` is the
+  ## module's own destroy.
   if r.confined:
-    r.inst.destroy()
+    r.inst.destroy(own)
   else:
+    plainOwn = (own, r.s)
     kitDestroy(r.ctx, disposePlain)
   check r.far.releases.load == r.near.connects.load
   check r.far.late.load == 0
@@ -681,6 +687,151 @@ suite "route lease of a plain module: who waits for a handler (ROUTE-LEASE R11, 
           if release:
             check s.set.close().isOk
           r.done()
+
+# A module that stops without closing the set ------------------------------------------------
+
+proc ownDestroy(s: S) {.nimcall, gcsafe, raises: [].} =
+  s.note("the module's destroy")
+
+proc awaitGone(s: S) {.nimcall, gcsafe, raises: [].} =
+  ## Until the kit has seen the module's own destroy return.
+  discard eventually(
+    proc(): bool =
+      {.cast(gcsafe).}:
+        moduleGone(plainServices.remoteRegistry)
+  )
+
+proc moveThenAwaitGone(s: S) {.nimcall, gcsafe, raises: [].} =
+  ## In a handler: a thread of the lease's has the hook to call once this has returned.
+  must s.lease.handleInstead(s.lease.handle().get(nil)).isOk
+  s.got.store(77)
+  s.awaitGone()
+
+proc publishOne(rc: ptr MockRc) {.thread.} =
+  rc.publish(1)
+
+var
+  failing: Thread[ptr MockRc]
+  heldClock: OwnedClock
+
+proc holdHandle(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+  ## The new handle is made only when the module is gone, and its clock with it.
+  if what == "materialize":
+    {.cast(gcsafe).}:
+      heldClock.reading.store(true)
+      must soon(heldClock.freed.load)
+
+suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
+  test "no end begins after a plain module's own destroy":
+    var r = remote(confined = false)
+    r.open()
+    discard r.s.lease.listen(r.s)
+    r.s.inEvent = proc(s: S) {.nimcall, gcsafe, raises: [].} =
+      if s.count == 1:
+        discard s.lease.handle() # so that a thread of the lease's tells the end
+    r.s.inSubEnd = awaitGone
+    r.far.wall.store(T0 + Admission)
+    r.far.publish(1)
+    check soon(r.s.told.len == 1)
+    r.done(ownDestroy)
+    check r.s.told ==
+      @["subscription " & Denied, "the module's destroy", "close_route", "release"]
+    check r.s.ended.load == 0
+
+  test "no replacement hook, over a remote binding and over the module's own":
+    for own in [false, true]:
+      var r = remote(confined = false)
+      let rc = (if own: r.near else: r.far)
+      if own:
+        check r.s.set.close().isOk
+        r.s.set = newRouteSet(r.services).expect("a set")
+      r.s.gate.store(false)
+      discard leaseOn(r.s.set, rc, r.s, twoClocks = true)
+      check r.use() == 0
+      r.s.inEvent = moveThenAwaitGone
+      discard r.s.lease.listen(r.s)
+      var t: Thread[ptr MockRc]
+      createThread(t, publishOne, rc)
+      check soon(r.s.got.load == 77)
+      r.done(ownDestroy)
+      joinThread(t)
+      check rc.made.load == 2 and rc.closes.load == 1
+      check r.s.replaced.load == 0
+      check r.s.told[0] == "the module's destroy"
+
+  test "nor when the module's creation fails":
+    proc createFails(
+        init: ModuleInit
+    ): Result[pointer, InvocationFailure] {.nimcall, gcsafe.} =
+      {.cast(gcsafe).}:
+        plainServices = init.services
+        let s = plainOwn.seen
+        let set = newRouteSet(init.services).expect("a set")
+        discard leaseOn(set, s.rc, s, twoClocks = true).listen(s)
+        try:
+          createThread(failing, publishOne, s.rc)
+        except ResourceExhaustedError:
+          must(false)
+        must soon(s.got.load == 77)
+      err(failure(ecModule, "no module"))
+
+    failures.store(0)
+    let rc = newMock()
+    let s = newSeen(rc)
+    s.inEvent = moveThenAwaitGone
+    plainOwn = (nil, s)
+    var inp = kitruntime.input()
+    inp.runtimeControl = addr rc.binding
+    var ctx: ptr LogosModuleContext
+    check int(kitInit(addr inp, addr ctx, false, createFails).code) != 0
+    joinThread(failing)
+    check ctx == nil and s.replaced.load == 0 and failures.load == 0
+    check rc.made.load == 2 and rc.closes.load == 1
+
+  test "a confined module's is not told what was queued behind its destroy":
+    var r = remote(confined = true)
+    r.open()
+    r.far.wall.store(T0 + Admission)
+    r.done(
+      proc(s: S) {.nimcall, gcsafe, raises: [].} =
+        must s.lease.handle().error.code == ecNotAuthorised
+        s.ownDestroy()
+    )
+    check r.s.told == @["the module's destroy", "close_route", "release"]
+
+  test "a clock that was given is read no more":
+    failures.store(0)
+    let rc = newMock()
+    var inst = newInstance(rc)
+    heldClock.rc = rc
+    heldClock.freed.store(false)
+    heldClock.reading.store(false)
+    let set = newRouteSet(inst.services).expect("a set")
+    inst.seen.lease = newLease(
+        set, rcSchema().root, Schema, clock = clockOf(addr heldClock)
+      )
+      .expect("a lease")
+    rc.hook = holdHandle
+    inst.run(
+      proc(s: S) {.nimcall, gcsafe, raises: [].} =
+        must s.lease.renewIfDue().isOk
+        must s.lease.handle().error.code == ecNotReady
+    )
+    check soon(heldClock.reading.load)
+    inst.destroy(
+      after = proc(s: S) {.nimcall, gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          heldClock.freed.store(true)
+          # Time for a reading, while this holds up the rest of the stop.
+          discard eventually(
+            proc(): bool =
+              {.cast(gcsafe).}:
+                heldClock.late.load > 0,
+            200,
+          )
+    )
+    check heldClock.freed.load and heldClock.late.load == 0 and failures.load == 0
+    check rc.made.load == 1 and rc.closes.load == 1
 
 suite "route leases over a remote binding: threads":
   test "a lease for each thread over one set, one of them foreign, until the release":

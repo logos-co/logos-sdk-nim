@@ -127,6 +127,7 @@ type
     gates*: ptr Gate
     helpers: ptr Helper ## under `lock`
     finals: ptr Final ## under `lock`
+    gone: Atomic[bool] ## the module's own destroy has run, or its creation has failed
 
 proc newRegistry*(): pointer =
   ## A registry for one instance, or nil when memory ran out.
@@ -134,6 +135,18 @@ proc newRegistry*(): pointer =
   if r != nil:
     initLock(r.lock)
   r
+
+proc endModule*(r: pointer) =
+  ## [ROUTE-LEASE R11, R12] The module's own destroy has run, or its creation has failed: a
+  ## lease calls it no more, for what it uses may be freed. `endRegistry` begins with this.
+  ## A confined module, whose threads end in between, has it on its thread right after its
+  ## destroy.
+  if r != nil:
+    cast[ptr Registry](r).gone.store(true)
+
+proc moduleGone*(r: pointer): bool =
+  ## Whether `endModule` came. Not after `endRegistry`.
+  r != nil and cast[ptr Registry](r).gone.load
 
 proc newGate*(): ptr Gate =
   result = cast[ptr Gate](cCalloc(1, csize_t(sizeof(Gate))))
@@ -382,6 +395,7 @@ proc endRegistry*(r: pointer) =
   if r == nil:
     return
   let reg = cast[ptr Registry](r)
+  endModule(r)
   # [ROUTE-LEASE R8] First the threads, which use the bindings; what they had still to
   # do on the module thread is dropped where they post it. Then what nobody ended.
   discard joinHelpers(r)

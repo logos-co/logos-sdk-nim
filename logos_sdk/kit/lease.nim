@@ -206,6 +206,7 @@ type
     onReplaced: LeaseReplacedProc ## these two until the close or the end takes them
     onEnd: LeaseEndProc
     closed: bool
+    moduleGone: bool ## its own destroy has run: nothing of the consumer's is called
     isOver: bool ## R11: ended with its remote binding
     over: ErrorCode ## and what every use answers from then on
     tells: bool ## the binding's release has still to tell the consumer
@@ -494,14 +495,27 @@ proc keep(s: ptr LeaseSubObj) =
 
 # Time ------------------------------------------------------------------------------
 
+proc mayCallLocked(l: RouteLease): bool =
+  ## [ROUTE-LEASE R11, R12] Nothing of the consumer's begins once the module's own destroy
+  ## has run: a hook, an end, a clock. The registry is there: `finalLease` comes before its
+  ## end, and `guestForget` takes it out.
+  if not l.moduleGone:
+    l.moduleGone = moduleGone(l.registry)
+  not l.moduleGone
+
+proc mayCall(l: RouteLease): bool =
+  acquire(l.lock)
+  result = l.mayCallLocked
+  release(l.lock)
+
 proc now(l: RouteLease): LeaseTime =
-  ## Never under a lock: a test's clock is its own code. [ROUTE-LEASE R12] It is the
-  ## consumer's as the callbacks are: a closed lease reads the system's instead, and the
-  ## set's close waits for a reading.
+  ## Never under a lock: a test's clock is its own code. [ROUTE-LEASE R3, R12] It is the
+  ## consumer's as the callbacks are: a lease that is closed, or whose module is gone, reads
+  ## the system's instead, and the set's close waits for a reading.
   var clock: LeaseClock
   if l.clock.wallMs != nil or l.clock.monoMs != nil:
     acquire(l.lock)
-    if not l.closed:
+    if not l.closed and l.mayCallLocked:
       clock = l.clock
       inc l.reading
     release(l.lock)
@@ -1269,7 +1283,7 @@ func bytesOf(n: ptr EventNode): ptr UncheckedArray[byte] =
   cast[ptr UncheckedArray[byte]](cast[uint](n) + uint(sizeof(EventNode)))
 
 proc callEnd(s: ptr LeaseSubObj, code: ErrorCode) =
-  if s.onEnd != nil:
+  if s.onEnd != nil and s.lease.mayCall:
     s.inFrame:
       s.onEnd(LeaseSubscription(p: s), code, s.user)
 
@@ -1632,6 +1646,8 @@ proc inHook(l: RouteLease): bool =
 
 proc tellOne(l: RouteLease, x: Tell, mayWait: bool): bool =
   ## False when the rest of it needs a thread that may wait.
+  if not l.mayCall:
+    return true
   if not x.over:
     while true:
       let s = l.nextSub(sfUntried, x.new)
@@ -1642,7 +1658,7 @@ proc tellOne(l: RouteLease, x: Tell, mayWait: bool): bool =
       if not done:
         return false
     acquire(l.lock)
-    let hook = (if x.hook and not l.closed: l.onReplaced else: nil)
+    let hook = (if x.hook and not l.closed and l.mayCallLocked: l.onReplaced else: nil)
     release(l.lock)
     if hook != nil:
       var frame = TellFrame(lease: l, hook: true, outer: tellFrames)
@@ -1661,7 +1677,8 @@ proc tellOne(l: RouteLease, x: Tell, mayWait: bool): bool =
     if not done:
       return false
   acquire(l.lock)
-  let cb = l.onEnd # none when the lease was closed
+  # None when the lease was closed.
+  let cb = (if l.mayCallLocked: l.onEnd else: nil)
   l.onEnd = nil
   l.onReplaced = nil
   release(l.lock)
@@ -2664,6 +2681,9 @@ proc finalLease(f: ptr Final) {.nimcall, gcsafe, raises: [].} =
   ## is left: nobody closed it, or a call is still in flight. Not on the module thread.
   let l = cast[RouteLease](cast[uint](f) - uint(offsetOf(RouteLeaseObj, final)))
   l.ref1()
+  acquire(l.lock)
+  l.moduleGone = true # it asks the registry no more, which goes next
+  release(l.lock)
   l.shut()
   let c = l.takeCall()
   if not c.isNil:
