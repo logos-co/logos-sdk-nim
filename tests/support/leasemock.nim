@@ -105,6 +105,46 @@ type
     peer*: ptr MockRc ## what `connect_remote` gives a binding to
     admissionUntil*: uint64 ## of that binding, 0: none
 
+# Memory that lives until the program ends --------------------------------------------------
+
+type
+  KeptHead = object
+    next: ptr KeptHead
+
+  Kept[T] = object
+    head: KeptHead
+    it: T
+
+var kept: Atomic[ptr KeptHead]
+
+proc keepBlock(size: int): ptr KeptHead =
+  result = cast[ptr KeptHead](allocShared0(size))
+  result.next = kept.load
+  while not kept.compareExchangeWeak(result.next, result):
+    discard
+
+proc keep*(T: typedesc): ptr T =
+  ## A zeroed `T` in shared memory that lives until the program ends: a late callback
+  ## finds it. It is freed then, so what the kit forgot behind it is seen as a leak.
+  addr cast[ptr Kept[T]](keepBlock(sizeof(Kept[T]))).it
+
+proc keepBytes(p: ptr UncheckedArray[uint8], n: int): ptr UncheckedArray[uint8] =
+  ## A copy of `n` bytes that lives as long.
+  result = cast[ptr UncheckedArray[uint8]](addr cast[ptr Kept[uint8]](keepBlock(
+    sizeof(Kept[uint8]) + n
+  )).it)
+  if n > 0:
+    copyMem(result, p, n)
+
+addExitProc(
+  proc() {.noconv.} =
+    var k = kept.exchange(nil)
+    while k != nil:
+      let next = k.next
+      deallocShared(k)
+      k = next
+)
+
 proc `hook=`*(rc: ptr MockRc, fn: MockHook) =
   ## Also while threads use the mock. `hookUser` goes before it.
   rc.hookFn.store(cast[pointer](fn))
@@ -358,9 +398,7 @@ proc prepare(
   let text = $name
   for i in 0 ..< min(text.len, 31):
     c.name[i] = text[i]
-  c.params = cast[ptr UncheckedArray[uint8]](allocShared(max(int(paramsLen), 1)))
-  if paramsLen > 0:
-    copyMem(c.params, params, int(paramsLen))
+  c.params = keepBytes(params, int(paramsLen))
   c.paramsLen = int(paramsLen)
   c.complete = callbacks.complete
   c.user = callbacks.userData
@@ -665,34 +703,6 @@ proc rcObserveEnd(
     user: pointer,
 ): LogosResult {.cdecl, gcsafe, raises: [].} =
   LogosResult()
-
-type
-  KeptHead = object
-    next: ptr KeptHead
-
-  Kept[T] = object
-    head: KeptHead
-    it: T
-
-var kept: Atomic[ptr KeptHead]
-
-proc keep*(T: typedesc): ptr T =
-  ## A zeroed `T` in shared memory that lives until the program ends: a late callback
-  ## finds it. It is freed then, so what the kit forgot behind it is seen as a leak.
-  let k = cast[ptr Kept[T]](allocShared0(sizeof(Kept[T])))
-  k.head.next = kept.load
-  while not kept.compareExchangeWeak(k.head.next, addr k.head):
-    discard
-  addr k.it
-
-addExitProc(
-  proc() {.noconv.} =
-    var k = kept.exchange(nil)
-    while k != nil:
-      let next = k.next
-      deallocShared(k)
-      k = next
-)
 
 proc newMock*(): ptr MockRc =
   ## A mock of its own.
