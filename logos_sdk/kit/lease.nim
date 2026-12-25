@@ -1516,9 +1516,13 @@ func carryAgain(code: ErrorCode): bool =
   code == ecNotAuthorised or code == ecNotReady or code == ecTransport
 
 proc pumpOnHelper(arg: pointer) {.nimcall, gcsafe, raises: [].} =
+  ## With a reference to `s`, and one to its lease: the module's stop frees that without
+  ## its set's close, which waits for a handler.
   let s = cast[ptr LeaseSubObj](arg)
+  let l = s.lease
   s.pump()
   s.unref()
+  l.leave()
 
 proc moved(s: ptr LeaseSubObj, onHelper: bool) =
   ## The move is over: what waited for it is delivered, never on the thread of a use of
@@ -1545,6 +1549,7 @@ proc moved(s: ptr LeaseSubObj, onHelper: bool) =
   if not mine:
     return
   discard s.refs.fetchAdd(1, moRelaxed)
+  s.lease.ref1()
   if onHelper or not s.lease.runOnHelper(pumpOnHelper, s):
     pumpOnHelper(s)
 

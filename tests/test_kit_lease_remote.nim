@@ -794,6 +794,10 @@ var
   frees: Atomic[int] ## how often the last reference of a lease went
   carried: LeaseSubscription
 
+proc movesOnce(s: S) {.thread.} =
+  kitEnter()
+  must s.lease.handleInstead(s.lease.handle().get(nil)).isOk
+
 proc endTheUse(what: cstring) {.nimcall, gcsafe, raises: [].} =
   ## The use ends when the stop has found its lease.
   if what == "run" and not running.exchange(true):
@@ -954,6 +958,49 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     mayRelease.store(true)
     joinThread(stop)
     check r.near.closes.load == 2 and r.near.late.load == 0 and failures.load == 0
+    for k in 0 ..< 2:
+      check r.near.handles[k].releases.load == 1
+
+  test "a handler on a thread of the lease's outlives neither the lease nor the stop":
+    # A use's move leaves an event to that thread, which starts when the stop has joined
+    # the others. The handler gives its subscription up, which needs the lease once more.
+    var r = remote(confined = false)
+    r.ownSet()
+    for flag in [addr dropping, addr running, addr mayRelease, addr stopped]:
+      flag[].store(false)
+    frees.store(0)
+    r.s.inEvent = proc(s: S) {.nimcall, gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        must carried.unsubscribe().isOk
+      s.got.store(77)
+      s.awaitGate()
+    carried = r.s.lease.listen(r.s)
+    r.near.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      if what == "unsubscribe" and not dropping.exchange(true):
+        rc.handles[0].addr.deliver(5)
+        must soon(running.load)
+    finalsPause = proc(what: cstring) {.nimcall, gcsafe, raises: [].} =
+      if what == "last":
+        frees += 1
+      elif what == "run" and not running.exchange(true):
+        {.cast(gcsafe).}:
+          must soon(ofPause.s.got.load == 77)
+    ofPause = (r.services, r.near, r.s)
+    var t: Thread[S]
+    var stop: Thread[ptr LogosModuleContext]
+    createThread(t, movesOnce, r.s)
+    check soon(dropping.load)
+    createThread(stop, stops, r.ctx)
+    joinThread(t)
+    check not eventually(
+      proc(): bool =
+        stopped.load or frees.load > 0,
+      60,
+    )
+    r.s.gate.store(true)
+    joinThread(stop)
+    finalsPause = nil
+    check frees.load == 1 and failures.load == 0
     for k in 0 ..< 2:
       check r.near.handles[k].releases.load == 1
 
