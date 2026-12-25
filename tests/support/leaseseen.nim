@@ -32,8 +32,7 @@ type Seen* = object
   noted: int
 
 proc newSeen*(rc: ptr MockRc): ptr Seen =
-  ## Never freed, as the mock.
-  result = cast[ptr Seen](allocShared0(sizeof(Seen)))
+  result = keep(Seen)
   initLock(result.lock)
   result.rc = rc
   result.endCode.store(-1)

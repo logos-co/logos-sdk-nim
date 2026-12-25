@@ -12,7 +12,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[atomics, locks, os, strutils]
+import std/[atomics, exitprocs, locks, os, strutils]
 import results
 import logos_sdk_common/abi/[cstatus, types]
 import logos_sdk_common/contracts/rc_types
@@ -85,7 +85,8 @@ type
     establishes*, renews*, closes*, materializing*, releases*, connects*: Atomic[int]
     manual*: Atomic[bool]
       ## prepared Runtime Control calls wait for `finish`; else they complete in `submit`
-    hookFn: Atomic[pointer] ## `hook`
+    hookFn: Atomic[pointer]
+      ## `hook`
       ## before a call is answered (its name), a handle made ("materialize"), a route's
       ## call answered ("route"), a subscription ended by its consumer ("unsubscribe"), a
       ## handle released ("route release"), and the binding released ("release")
@@ -665,9 +666,37 @@ proc rcObserveEnd(
 ): LogosResult {.cdecl, gcsafe, raises: [].} =
   LogosResult()
 
+type
+  KeptHead = object
+    next: ptr KeptHead
+
+  Kept[T] = object
+    head: KeptHead
+    it: T
+
+var kept: Atomic[ptr KeptHead]
+
+proc keep*(T: typedesc): ptr T =
+  ## A zeroed `T` in shared memory that lives until the program ends: a late callback
+  ## finds it. It is freed then, so what the kit forgot behind it is seen as a leak.
+  let k = cast[ptr Kept[T]](allocShared0(sizeof(Kept[T])))
+  k.head.next = kept.load
+  while not kept.compareExchangeWeak(k.head.next, addr k.head):
+    discard
+  addr k.it
+
+addExitProc(
+  proc() {.noconv.} =
+    var k = kept.exchange(nil)
+    while k != nil:
+      let next = k.next
+      deallocShared(k)
+      k = next
+)
+
 proc newMock*(): ptr MockRc =
-  ## A mock of its own, never freed: a late callback finds it.
-  result = cast[ptr MockRc](allocShared0(sizeof(MockRc)))
+  ## A mock of its own.
+  result = keep(MockRc)
   initLock(result.lock)
   initLock(result.publishing)
   result.wall.store(T0)

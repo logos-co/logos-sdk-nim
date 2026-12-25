@@ -86,13 +86,13 @@ proc runAsyncStep(payload: pointer) {.lcnModuleThread.} =
 
 proc start*(i: Instance, fn: Step): ptr Posted =
   ## `fn` on the module thread, soon.
-  result = cast[ptr Posted](allocShared0(sizeof(Posted)))
+  result = keep(Posted)
   result.fn = fn
   result.seen = i.seen
   i.services.poster.post(entered(runStep), result)
 
 proc start*(i: Instance, fn: AsyncStep): ptr Posted =
-  result = cast[ptr Posted](allocShared0(sizeof(Posted)))
+  result = keep(Posted)
   result.asyncFn = fn
   result.seen = i.seen
   i.services.poster.post(entered(runAsyncStep), result)
