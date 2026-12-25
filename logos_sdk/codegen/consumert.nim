@@ -387,17 +387,20 @@ proc insideCallOf*(c: PreparedCall): bool =
   ## call's completion is nested in it.
   not c.p.isNil and (callFrames.holds(c.p) or entryFrames.holds(c.p))
 
-proc insideHandlerOf*(b: BindingEvents): bool =
-  ## Whether a handler of one of `b`'s subscriptions runs on this thread inside
-  ## the binding's own delivery. A confined kit's handlers never do (G339).
-  if b.isNil or b.dispatch.confined:
-    return false
+proc insidePlainHandlerOf*(b: BindingEvents): bool =
+  ## `insideHandlerOf` in a kit without a dispatcher. It reads nothing of `b`, which
+  ## another thread may be freeing.
   var f = subFrames
   while f != nil:
     if f.sub.kind == okBinding and f.sub.binding == b:
       return true
     f = f.outer
   false
+
+proc insideHandlerOf*(b: BindingEvents): bool =
+  ## Whether a handler of one of `b`'s subscriptions runs on this thread inside
+  ## the binding's own delivery. A confined kit's handlers never do (G339).
+  not b.isNil and not b.dispatch.confined and insidePlainHandlerOf(b)
 
 proc insideBindingEnd*(rc: ptr LogosRuntimeControlBinding): bool =
   ## Whether the subscription-end callback of `rc` runs on this thread, where no
@@ -435,7 +438,7 @@ func releasedByLease(): InvocationFailure =
 func refusedInEnd(): InvocationFailure =
   failure(
     ecNotReady,
-    "an operation through the Runtime Control binding from its subscription-end callback (INTERFACE l.1480)",
+    "an operation through the Runtime Control binding from its subscription-end callback (INTERFACE l.1484)",
   )
 
 func refusedInHandler*(): InvocationFailure =

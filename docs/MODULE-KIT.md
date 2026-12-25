@@ -300,6 +300,7 @@ let changes = ?lease.subscribe(MeterChangedEvent, onChanged, user = state)
   use. `requestKey` is for that open only. `clock` is for tests: a wall clock in Unix milliseconds and a
   clock that is never set, of which the smaller rest counts (R3). The set holds the lease; `close(set)`
   closes it, and it is not used after that: then nothing of `user` or of the clock is touched any more.
+  That close waits for a reading of the clock, so a clock does not close the set.
   Do not `release` a lease's handle.
 - **Callbacks are `nimcall` procedures with a `user` pointer,** as `subscribe`'s are. A lease is shared
   memory of its own and works from any thread, under orc and refc. A closure, or a value of a refc heap,
@@ -363,8 +364,11 @@ and never gets a new admission by itself: connect again, make a new lease, and r
   callbacks, waits for what still runs, and gives the binding back. It is refused inside a callback of the
   binding or of a lease over it, and on a module thread while it would have to wait: there, use
   `await releaseAsync(binding)`.
-- A `close(set)` while the release runs returns at once and leaves the rest to it: what the callbacks and
-  the clock use is yours again only when the release has ended.
+- While it runs, other threads may use and close the leases and sets over the binding: a use answers
+  NOT_READY, and the release waits for a `close(set)` that began before it. A `close(set)` after that returns
+  at once and leaves the rest to the release: what the callbacks and the clock use is yours again only when
+  the release has ended. What other threads do on the binding itself, without a set, must have returned
+  before, and nothing uses the binding afterwards (INTERFACE l.3957, l.3960).
 - `connectRemote` waits up to 5 s for a release that still runs in the background, or it would get the
   admission that the release is about to give up.
 - Under Mutual Runtime Enrollment there is no deadline: once the connection is lost each use fails with

@@ -1,5 +1,5 @@
 ## Route leases for module code [IMPL] (logos-sdk-common docs/ROUTE-LEASE.md; DECISIONS
-## G1400-G1413): one route kept usable for as long as a consumer needs it.
+## G1400-G1414): one route kept usable for as long as a consumer needs it.
 ##
 ## `newLease(set, root, schema, …)` makes a lease that a `RouteSet` holds. A lease
 ## stands where a route handle stands: `lease.invoke(request)`,
@@ -56,7 +56,8 @@ const
   LeaseEventsKept* = 1024
     ## [IMPL] In a plain module: how many events of one subscription wait for its handler
     ## before the thread that delivers the next one waits too, as it would in the handler
-    ## itself. As many as a confined module's queue has.
+    ## itself. As many as a confined module's queue has. More of them wait while the
+    ## subscription moves, and while its handler makes a call that may block.
   MaxGoneKept = 64
     ## [IMPL] How many released handles stay known, so that a late use of one is refused
     ## NOT_READY instead of as a misuse.
@@ -240,6 +241,7 @@ type
 
     subs: ptr LeaseSubObj ## R6: the subscriptions made through the lease
     closeCalls: int ## `close_route` calls that were not answered
+    holdsGate: bool ## R11: the binding's release waits for `renewing` and `closeCalls`
     closing: ptr CloseCall ## those of the module thread
     closers: ptr Closer
     final: Final ## for a module that stops without closing the lease
@@ -474,7 +476,7 @@ proc unref(s: ptr LeaseSubObj) =
 
 proc keep(s: ptr LeaseSubObj) =
   ## A binding would not end one of its parts, and so still has this memory as that
-  ## part's user data [SPEC INTERFACE l.1436-1437]: it is never freed.
+  ## part's user data [SPEC INTERFACE l.1438-1439]: it is never freed.
   discard s.refs.fetchAdd(1, moRelaxed)
 
 # Time ------------------------------------------------------------------------------
@@ -565,6 +567,18 @@ proc refusalLocked(l: RouteLease, t: LeaseTime): Opt[InvocationFailure] =
 proc allDoneLocked(l: RouteLease): bool =
   l.closed and not l.renewing and l.closeCalls == 0 and l.releasing == 0
 
+proc holdGateLocked(l: RouteLease) =
+  ## [ROUTE-LEASE R11] With `renewing` or one more of `closeCalls`: the binding's release
+  ## waits for them itself, since the lease's set may be closed and gone by then.
+  if l.gate != nil and not l.holdsGate:
+    l.holdsGate = beginGate(l.gate, own = true)
+
+proc leavesGateLocked(l: RouteLease): bool =
+  ## With one of them less: whether `endGate` is to follow, after the lock.
+  result = l.holdsGate and not l.renewing and l.closeCalls == 0
+  if result:
+    l.holdsGate = false
+
 proc checkDone(l: RouteLease) =
   ## Something that a close or a release of the binding may wait for has ended.
   var c: ptr Closer
@@ -588,7 +602,7 @@ func toFailure(f: RcFailure): InvocationFailure =
 func bindingEndRefused(): InvocationFailure =
   failure(
     ecNotReady,
-    "a Runtime Control operation from the binding's subscription-end callback (INTERFACE l.1480)",
+    "a Runtime Control operation from the binding's subscription-end callback (INTERFACE l.1484)",
   )
 
 func bindingReleased(): InvocationFailure =
@@ -655,6 +669,7 @@ proc beginLocked(l: RouteLease, need: Need, t: LeaseTime) =
   ## The job has a reference of its own, until `settle` or `abandon`.
   inc l.started
   l.renewing = true
+  l.holdGateLocked()
   l.job.serial = l.started
   l.job.reopen = not l.opened or l.routeOver
   l.job.gone = not l.hasHandle(need.refused)
@@ -895,6 +910,7 @@ proc settle(
       if l.closed:
         stray = j.route.text
         inc l.closeCalls
+        l.holdGateLocked()
       else:
         l.route.put(j.route.view)
         l.opened = true
@@ -911,8 +927,11 @@ proc settle(
   while w != nil:
     l.answerLocked(w, t)
     w = w.next
+  let leaves = l.leavesGateLocked
   broadcast(l.changed)
   release(l.lock)
+  if leaves:
+    endGate(l.gate)
   # [ROUTE-LEASE R12] The tasks before the waiting uses, so that a hook comes first where
   # it can.
   l.tell(here)
@@ -940,8 +959,11 @@ proc abandon(l: RouteLease) =
   while w != nil:
     copyFailure(w.failure, failureIn(l.lastFailure))
     w = w.next
+  let leaves = l.leavesGateLocked
   broadcast(l.changed)
   release(l.lock)
+  if leaves:
+    endGate(l.gate)
   l.postAll(waiting)
   l.checkDone()
   l.leave()
@@ -2228,7 +2250,10 @@ proc unsubscribe*(sub: LeaseSubscription): Result[void, InvocationFailure] =
 proc closeAnswered(l: RouteLease) =
   acquire(l.lock)
   dec l.closeCalls
+  let leaves = l.leavesGateLocked
   release(l.lock)
+  if leaves:
+    endGate(l.gate)
   l.checkDone()
 
 proc freeCloseCall(c: ptr CloseCall) =
@@ -2366,6 +2391,7 @@ proc shut(l: RouteLease) =
       l.routeClosed = true
       route = l.route.text
       inc l.closeCalls
+      l.holdGateLocked()
   broadcast(l.changed)
   release(l.lock)
   l.postAll(waiting)
@@ -2510,6 +2536,7 @@ proc guestWindDown(p: pointer, mayWait: bool): bool {.nimcall, gcsafe, raises: [
       break
     l.routeClosed = true
     inc l.closeCalls
+    l.holdGateLocked()
     let route = l.route.text
     release(l.lock)
     l.closeByName(route)

@@ -50,12 +50,14 @@ type
       ## [SPEC INTERFACE §5.2] verified Open Admission deadline (Unix ms), or 0
       ## for Mutual Runtime Enrollment
     lock*: Lock
-    idle*: Cond ## signalled when `active` drops to 0 while closing
+    idle*: Cond
+      ## signalled when `active` drops to 0 while closing, `asking` to 0, or a user goes
     active*: int ## vtable operations on `binding` that have not returned
     state*: GateState
     calls*: ptr PreparedNode
     handlers*: ptr HandlerNode
     users*: ptr GateUser ## under `lock`: the route sets over it
+    asking*: int ## under `lock`: threads that ask them something
     dispatch*: Dispatcher ## the instance's: a confined kit's module thread, or none
     registry*: pointer
     release*: ptr GateRelease ## under `lock`: a release that a confined thread runs
@@ -72,9 +74,15 @@ type
       ## Ends its leases, then the set. True once done. Without `wait` it is asked
       ## again after each `pokeGate`; with it, it returns at the end.
 
+  GateUserEnds* = enum ## Who ends a route set over the binding, once.
+    geNobody
+    geOwner ## its `close`, which the binding's release waits for
+    geBinding ## the binding's release
+
   GateUser* = object
     ops*: ptr GateUserOps
     user*: pointer
+    ends*: GateUserEnds ## under the gate's lock
     next*, prev*: ptr GateUser
 
   GateDone* = proc(user: pointer, done: bool) {.nimcall, gcsafe, raises: [].}
@@ -155,7 +163,7 @@ proc register*(r: pointer, g: ptr Gate) =
 # Operations on a gate ------------------------------------------------------------------
 
 proc beginGate*(g: ptr Gate, own = false): bool =
-  ## [SPEC l.3893; IFC-0505, IFC-0507] One operation on the gate's binding begins.
+  ## [SPEC INTERFACE l.3957, l.3960; IFC-0505, IFC-0507] One operation on the gate's binding begins.
   ## False once its release has begun, except for the release's `own` ones, which
   ## come before the Runtime's. A nil gate is the instance's own binding, which is
   ## never released. Pair with `endGate`.
@@ -211,8 +219,39 @@ proc addUser*(g: ptr Gate, u: ptr GateUser): bool =
     g.users = u
   release(g.lock)
 
-proc removeUser*(g: ptr Gate, u: ptr GateUser) =
+proc closeUser*(g: ptr Gate, u: ptr GateUser): bool =
+  ## [ROUTE-LEASE R11] Its owner closes the route set, and calls `removeUser` when that
+  ## is done: a release of the binding waits until then, since the routes of the set's
+  ## leases are to be closed by their names first. False when such a release has come to
+  ## the set before, and ends it.
   acquire(g.lock)
+  result = u.ends == geNobody
+  if result:
+    u.ends = geOwner
+  release(g.lock)
+
+proc nextUser*(g: ptr Gate, mayWait: bool, left: var bool): ptr GateUser =
+  ## The next route set for the gate's release to end, or nil. Then `left` says whether
+  ## one is there still, whose owner closes it: `removeUser` pokes the gate. With
+  ## `mayWait` it waits for that.
+  acquire(g.lock)
+  while true:
+    result = g.users
+    while result != nil and result.ends == geOwner:
+      result = result.next
+    left = g.users != nil
+    if result != nil or not left or not mayWait:
+      break
+    wait(g.idle, g.lock)
+  if result != nil:
+    result.ends = geBinding
+  release(g.lock)
+
+proc removeUser*(g: ptr Gate, u: ptr GateUser) =
+  ## Its memory may go afterwards: no thread asks it anything any more.
+  acquire(g.lock)
+  while g.asking > 0:
+    wait(g.idle, g.lock)
   if u.prev != nil:
     u.prev.next = u.next
   elif g.users == u:
@@ -221,7 +260,9 @@ proc removeUser*(g: ptr Gate, u: ptr GateUser) =
     u.next.prev = u.prev
   u.next = nil
   u.prev = nil
+  broadcast(g.idle)
   release(g.lock)
+  pokeGate(g)
 
 # Helper threads and finals ------------------------------------------------------------
 

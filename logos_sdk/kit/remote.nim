@@ -453,12 +453,21 @@ proc firstUser(g: ptr Gate): ptr GateUser =
 proc anyUser(
     g: ptr Gate, ask: proc(u: ptr GateUser): bool {.nimcall, gcsafe, raises: [].}
 ): bool =
-  ## Asks each route set over `g`. They come and go on the threads that use the
-  ## binding, which a release may assume quiet but for the sets' own callbacks.
-  var u = firstUser(g)
+  ## Asks each route set over `g`. None of them goes meanwhile (`removeUser`).
+  acquire(g.lock)
+  inc g.asking
+  var u = g.users
+  release(g.lock)
   while u != nil and not result:
     result = ask(u)
+    acquire(g.lock)
     u = u.next
+    release(g.lock)
+  acquire(g.lock)
+  dec g.asking
+  if g.asking == 0:
+    broadcast(g.idle)
+  release(g.lock)
 
 proc insideUser(u: ptr GateUser): bool {.nimcall.} =
   u.ops.inside(u.user)
@@ -499,8 +508,11 @@ proc stepRelease(t: ptr TaskNode, drop: bool) {.nimcall, gcsafe, raises: [].} =
   release(g.lock)
   if not drop:
     while true:
-      let u = firstUser(g)
+      var left = false
+      let u = nextUser(g, mayWait = false, left)
       if u == nil:
+        if left:
+          return
         break
       if not u.ops.windDown(u.user, wait = false):
         return
@@ -582,13 +594,13 @@ proc releaseThere(rb: RemoteBinding): Result[void, RcFailure] =
   deinitLock(w.lock)
 
 proc release*(rb: RemoteBinding): Result[void, RcFailure] =
-  ## [SPEC INTERFACE l.3891-3898; IFC-0503, IFC-0505 to IFC-0507; ROUTE-LEASE R11]
+  ## [SPEC INTERFACE l.3955-3961; IFC-0503, IFC-0505 to IFC-0507; ROUTE-LEASE R11]
   ## Ends the binding, once: new operations are refused from now on; the leases of
   ## each route set over it end, and their consumer hears it (NOT_READY); each such
   ## set is emptied, and answers NOT_READY from then on, though its owner still
   ## `close`s it; the operations running are waited for; then the Runtime's `release`
   ## runs. Of what the module made without a set, provider sessions, route handles and
-  ## logical routes stay (l.3897).
+  ## logical routes stay (l.3961).
   ##
   ## Refused after a first release, and, with nothing changed, from a callback of this
   ## binding or of what a route set over it holds. On a confined module's thread it is
@@ -620,7 +632,8 @@ proc release*(rb: RemoteBinding): Result[void, RcFailure] =
     return rb.releaseThere()
   ?close(g)
   while true:
-    let u = firstUser(g)
+    var left = false
+    let u = nextUser(g, mayWait = true, left)
     if u == nil:
       break
     discard u.ops.windDown(u.user, wait = true)

@@ -411,6 +411,116 @@ suite "route lease over a remote binding: the release (ROUTE-LEASE R11)":
       check r.far.made.load == 0
       r.done()
 
+  test "waits for a set that another thread closes, with its lease's route still open":
+    var r = remote(confined = false)
+    r.open()
+    r.far.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      noteFar(rc, what)
+      if what == "route release" and cast[S](rc.hookUser).invalid.exchange(1) == 0:
+        # In the lease's close, before its route's: the binding's release may overtake it.
+        for _ in 0 ..< 150:
+          if rc.releases.load == 0:
+            sleep(2)
+    var t: Thread[S]
+    proc closer(s: S) {.thread.} =
+      kitEnter()
+      must s.set.close().isOk
+
+    createThread(t, closer, r.s)
+    check soon(r.s.invalid.load == 1)
+    check release(r.binding).isOk
+    joinThread(t)
+    check r.s.told == @["close_route", "release"]
+    r.done()
+    check r.far.closes.load == 1
+
+  test "waits for what a set that its module's thread closed has left":
+    for opening in [false, true]:
+      var r = remote(true)
+      if opening:
+        discard leaseOn(r.s.set, r.far, r.s, twoClocks = true)
+      else:
+        r.open()
+      r.far.manual.store(true)
+      if opening:
+        r.within(
+          proc(s: S) {.nimcall, gcsafe, raises: [].} =
+            discard s.lease.handle()
+        )
+      r.within(
+        proc(s: S) {.nimcall, gcsafe, raises: [].} =
+          must s.set.close().isOk
+      )
+      let owed = r.far.pending(if opening: "establish_route" else: "close_route")
+      check owed != nil
+      var rel: Thread[RemoteBinding]
+      proc releaser(b: RemoteBinding) {.thread.} =
+        kitEnter()
+        must release(b).isOk
+
+      createThread(rel, releaser, r.binding)
+      check soon(isReleased(r.binding))
+      sleep(50)
+      check r.far.releases.load == 0
+      r.far.manual.store(false)
+      if owed != nil:
+        owed.finish()
+      joinThread(rel)
+      check r.s.told == @["close_route", "release"]
+      r.done()
+      check r.far.closes.load == 1
+
+  test "beside a close of its set: each does its part once, and neither uses freed memory":
+    # The more leases, the longer the close looks whether it runs in a callback of one.
+    var r: Remote
+    proc closer(s: S) {.thread.} =
+      kitEnter()
+      s.got += 1
+      while s.got.load < 2:
+        discard
+      for _ in 0 ..< s.invalid.load * 40:
+        cpuRelax()
+      must s.set.close().isOk
+
+    for round in 0 ..< 120:
+      r = remote(confined = false)
+      for _ in 0 ..< 150:
+        quietLease(r.s.set, r.far)
+      r.open()
+      r.s.invalid.store(round mod 60)
+      r.s.got.store(0)
+      var t: Thread[S]
+      createThread(t, closer, r.s)
+      while r.s.got.load == 0:
+        discard
+      r.s.got += 1
+      check release(r.binding).isOk
+      joinThread(t)
+      check r.far.closes.load == 1
+      check r.s.told[^1] == "release"
+      r.done()
+
+  test "from inside the close of its set it is refused, and does not wait for that one":
+    var r = remote(confined = false)
+    r.open()
+    r.far.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
+      noteFar(rc, what)
+      if what == "close_route":
+        let s = cast[S](rc.hookUser)
+        let e = release(s.bindingOf)
+        s.got.store(
+          if e.isErr:
+            ord(e.unsafeError.code)
+          else:
+            0
+        )
+    check r.s.set.close().isOk
+    check r.s.got.load == ord(ecNotReady)
+    check r.far.releases.load == 0
+    check release(r.binding).isOk
+    check r.s.told == @["close_route", "release"]
+    r.done()
+
   test "a connect waits for a release that still runs in the background":
     var r = remote(true)
     r.open()

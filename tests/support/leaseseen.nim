@@ -167,6 +167,11 @@ proc leaseOn*(
   seen.lease = result
   seen.set = set
 
+proc quietLease*(set: RouteSet, rc: ptr MockRc) =
+  ## One that says nothing. It goes with its set.
+  discard
+    newLease(set, rcSchema().root, Schema, clock = clockOf(rc, false)).expect("a lease")
+
 proc listen*(lease: RouteLease, seen: ptr Seen): LeaseSubscription =
   lease.subscribe(MeterChangedEvent, seenEvent, seenSubEnd, seenInvalid, seen).expect(
     "a subscription"

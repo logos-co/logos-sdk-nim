@@ -119,6 +119,10 @@ type
 
   RouteSet* = ptr RouteSetObj ## One module instance's routes; `close` it once.
 
+  ClosingFrame = object ## A `close` that empties its set, on this thread's stack.
+    set: RouteSet
+    outer: ptr ClosingFrame
+
   OpenedRoute* = object ## One route `openRoute` established.
     record*: LogosNSRuntimeControlRouteRecord
       ## As the Runtime returned it, without its one-time `invocation`.
@@ -142,6 +146,7 @@ func bindingReleased(): InvocationFailure =
 var
   setsLock: Lock
   liveSets: RawPtrSet
+  closingFrames {.threadvar.}: ptr ClosingFrame ## the innermost `close` on this thread
 
 initLock(setsLock)
 
@@ -172,7 +177,7 @@ proc admit(s: RouteSet): Result[void, InvocationFailure] =
     return err(
       failure(
         ecNotReady,
-        "a Runtime Control operation from the binding's subscription-end callback (INTERFACE l.1480)",
+        "a Runtime Control operation from the binding's subscription-end callback (INTERFACE l.1484)",
       )
     )
   ok()
@@ -454,7 +459,9 @@ proc empty(s: RouteSet, initFailed: bool): Result[void, InvocationFailure] =
     g = g.next
   s.drain(result)
   let r = s.events.close(keepRegistration = initFailed)
+  acquire(s.lock) # for `userInside`
   s.events = nil
+  release(s.lock)
   if r.isErr and result.isOk:
     result = r
 
@@ -497,7 +504,7 @@ proc close*(s: RouteSet, initFailed = false): Result[void, InvocationFailure] =
   ## then prepared calls (each waits for a running completion), then route handles
   ## (each waits for its handlers), then the Runtime Control subscriptions (each waits
   ## for its handlers), then what any of those added meanwhile. It waits for a release
-  ## of one of its items on another thread too. In `_MODULE_destroy` (l.1959-1960)
+  ## of one of its items on another thread too. In `_MODULE_destroy` (l.1970-1971)
   ## and, with `initFailed`, before `_MODULE_init` returns a failure, when the
   ## binding's end registration is kept (l.1954). Every item is released; the
   ## first failure is returned. `s` is not used again. A set that its remote
@@ -539,7 +546,7 @@ proc close*(s: RouteSet, initFailed = false): Result[void, InvocationFailure] =
     release(setsLock)
     return err(
       refusal(
-        "a Runtime Control operation from the binding's subscription-end callback (INTERFACE l.1480)"
+        "a Runtime Control operation from the binding's subscription-end callback (INTERFACE l.1484)"
       )
     )
   if insideHandlerOf(s.events):
@@ -549,14 +556,24 @@ proc close*(s: RouteSet, initFailed = false): Result[void, InvocationFailure] =
     release(setsLock)
     return err(
       refusal(
-        "closing a route set from a callback of a handle or call it holds (INTERFACE l.1485, l.2043)"
+        "closing a route set from a callback of a handle or call it holds (INTERFACE l.1490, l.2054)"
       )
     )
+  if s.gate != nil and not closeUser(s.gate, addr s.gateUser):
+    # [ROUTE-LEASE R11] Its remote binding's release has come to it at this moment.
+    s.byBinding = true
+    s.ownerDone = true
+    release(setsLock)
+    return ok()
   s.closing = true
   release(setsLock)
-  if s.gate != nil:
-    removeUser(s.gate, addr s.gateUser)
+  var frame = ClosingFrame(set: s, outer: closingFrames)
+  closingFrames = addr frame
   var first = s.empty(initFailed)
+  closingFrames = frame.outer
+  if s.gate != nil:
+    # [ROUTE-LEASE R11] Only now: a release of the binding waits until then.
+    removeUser(s.gate, addr s.gateUser)
   s.finish(first, keep = false)
   first
 
@@ -564,8 +581,16 @@ proc close*(s: RouteSet, initFailed = false): Result[void, InvocationFailure] =
 
 proc userInside(user: pointer): bool {.nimcall, gcsafe, raises: [].} =
   let s = cast[RouteSet](user)
-  if insideBindingEnd(s.rc) or (s.events != nil and insideHandlerOf(s.events)) or
-      s.insideItem:
+  var f = closingFrames
+  while f != nil:
+    if f.set == s:
+      return true # the release would wait for the `close` below it on the stack
+    f = f.outer
+  acquire(s.lock) # its owner's `close` may run on another thread
+  let events = s.events
+  release(s.lock)
+  if insideBindingEnd(s.rc) or s.insideItem or
+      (events != nil and not s.dispatch.confined and insidePlainHandlerOf(events)):
     return true
   var g = s.guestList
   while g != nil and not result:
@@ -651,7 +676,7 @@ proc materialize*(
     onRouteEnd: RouteEndProc = nil,
     user: pointer = nil,
 ): Result[RouteHandle, InvocationFailure] =
-  ## [SPEC INTERFACE §5.2; RUNTIME l.3033-3034] Materializes a ready route as
+  ## [SPEC INTERFACE §5.2; RUNTIME l.722] Materializes a ready route as
   ## a handle, wraps it and holds it. `root` is the contract the caller
   ## expects and `schema` its construction input. With no dispatcher,
   ## `onRouteEnd` may run before this returns, and also when it then fails
