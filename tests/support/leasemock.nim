@@ -15,6 +15,7 @@
 import std/[atomics, exitprocs, locks, os, strutils]
 import results
 import logos_sdk_common/abi/[cstatus, types]
+import logos_sdk_common/base/entrymarks
 import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/iface/outcome
 import logos_sdk/codegen/kitrt
@@ -360,6 +361,20 @@ proc finish*(c: ptr MockCall, code = high(int32)) {.raises: [], gcsafe.} =
     give(bytes, addr buffer, addr n)
     owner = LogosResponseOwner(state: buffer, release: release)
   c.complete(c.user, fail(status), buffer, n, owner)
+
+proc failOnC*(
+    c: ptr MockCall, code: ErrorCode, text: cstring
+) {.cdecl, gcsafe, raises: [], lcnNoNimHeap: "C strings and atomics only".} =
+  ## Fails the call with `text` as a Runtime in C does: nothing here registers the thread
+  ## with a Nim runtime, so the kit's callback may be the first that does.
+  if not c.completed.exchange(true):
+    c.complete(
+      c.user,
+      LogosResult(code: CErrorCode(ord(code)), message: text),
+      nil,
+      0,
+      LogosResponseOwner(),
+    )
 
 proc callSubmit(call: ptr LogosAsyncCall) {.cdecl, gcsafe, raises: [].} =
   let c = cast[ptr MockCall](call.state)

@@ -4,7 +4,7 @@
 ## consumer hears the same in the same order either way, and the binding is given back
 ## once, after everything over it.
 
-import std/[atomics, os, typedthreads]
+import std/[atomics, os, strutils, typedthreads]
 import unittest2
 import chronos/[asyncloop, timer]
 import logos_sdk/codegen/[confinedrt, consumert, kitrt]
@@ -633,6 +633,95 @@ proc leavesFirst(s: S) {.nimcall, gcsafe, raises: [].} =
   s.invalid.store(1)
   s.awaitGate()
   s.invalid.store(2)
+
+# On a thread that C made --------------------------------------------------------------------
+
+const
+  OutOfReach = "the meter is out of reach, and so is the one beside it"
+  Calls = 200
+
+type OnC = object
+  s: S
+  calls: array[Calls, ptr MockCall]
+  intact, before, after: int
+
+var kept {.threadvar.}: seq[string]
+
+proc useMemory() =
+  ## What the collector takes for free is somebody else's after this.
+  GC_fullCollect()
+  for _ in 0 ..< 50:
+    kept.add repeat('k', OutOfReach.len)
+
+proc usesLease(arg: pointer) {.lcnCallback.} =
+  ## A callback of the module's that C runs, with what it needs in its own frame.
+  let o = cast[ptr OnC](arg)
+  var held: array[4, string]
+  for i in 0 ..< held.len:
+    held[i] = repeat('t', OutOfReach.len)
+  for _ in 0 ..< 10:
+    must o.s.lease.invoke(MeterReadRequest(channel: 1)).isOk
+    useMemory()
+    var same = 0
+    for x in held:
+      if x == repeat('t', OutOfReach.len):
+        inc same
+    if same == held.len:
+      inc o.intact
+  kept = @[] # under ORC nobody else frees it on a thread that C made
+
+proc hearsFailure(
+    r: Result[MeterReadResponse, InvocationFailure], user: pointer
+) {.nimcall, gcsafe, raises: [].} =
+  ## Measures from in here: a second entry of the library beside the callback would tell
+  ## the collector of more of the stack.
+  let o = cast[ptr OnC](user)
+  if r.isErr and r.unsafeError.message == Opt.some(OutOfReach):
+    inc o.intact
+  if o.intact in [Calls div 2, Calls]:
+    GC_fullCollect()
+    o.before = o.after
+    o.after = getOccupiedMem()
+
+proc failsCalls(
+    arg: pointer
+) {.cdecl, gcsafe, raises: [], lcnNoNimHeap: "what it calls registers the thread".} =
+  ## As a Runtime in C: the kit's callback is the outermost of the library on this thread.
+  let o = cast[ptr OnC](arg)
+  for c in o.calls:
+    c.failOnC(ecTransport, OutOfReach)
+
+suite "route lease on a thread that C made (DECISIONS G339, G1458)":
+  test "a callback of the module's that uses a lease keeps what its frame holds":
+    var r = remote(confined = false)
+    r.open()
+    var o = OnC(s: r.s)
+    check onFreshThread(usesLease, addr o)
+    check o.intact == 10
+    r.done()
+    check failures.load == 0
+
+  test "a failed call leaves nothing there":
+    var r = remote(confined = false)
+    r.open()
+    r.far.manual.store(true)
+    var o = OnC(s: r.s)
+    var calls: seq[PreparedCall]
+    for i in 0 ..< Calls:
+      calls.add r.s.lease
+        .prepareInvoke(MeterReadRequest(channel: 1), hearsFailure, addr o)
+        .expect("a call")
+      calls[^1].submit()
+      o.calls[i] = addr r.far.calls[r.far.prepared.load - 1]
+    check onFreshThread(failsCalls, addr o)
+    check o.intact == Calls
+    when not defined(useMalloc):
+      # The second half of them needed no more memory than the first.
+      check o.after - o.before < Calls div 2 * OutOfReach.len
+    for c in calls:
+      check c.release().isOk
+    r.far.manual.store(false)
+    r.done()
 
 suite "route lease of a plain module: who waits for a handler (ROUTE-LEASE R11, R12)":
   test "that has ended its own subscription, on a thread of the lease's":
