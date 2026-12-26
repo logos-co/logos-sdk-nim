@@ -1291,6 +1291,44 @@ suite "route leases over a remote binding: threads":
     joinThread(rel)
     r.done()
 
+  test "nor does one that the release has not come to yet":
+    # It refuses every use from its beginning, and waits here for a renewal in the set
+    # made last, which it empties first.
+    var r = remote(false)
+    r.open()
+    r.far.handles[0].addr.endHandle(ecNotReady)
+    r.far.subscribeCode.store(ord(ecNotReady))
+    check r.use() == 0
+    let asked = r.far.subscribes.load
+    let other = newSeen(r.far)
+    discard
+      leaseOn(newRouteSet(r.binding).expect("a set"), r.far, other, twoClocks = true)
+    check other.lease.renewIfDue().isOk
+    r.s.gate.store(false)
+    r.s.got.store(0)
+    r.far.hook = holdRenewal
+    var t: Thread[S]
+    createThread(t, renewsNow, other)
+    let s = r.s
+    check soon(s.got.load == 77)
+    var rel: Thread[RemoteBinding]
+    proc releaser(b: RemoteBinding) {.thread.} =
+      kitEnter()
+      must release(b).isOk
+
+    createThread(rel, releaser, r.binding)
+    check soon(s.lease.renewIfDue().isErr)
+    r.far.advance(1_000)
+    check s.lease.renewIfDue().error.code == ecNotReady
+    check not s.lease.isDone and r.far.subscribes.load == asked
+    r.far.hook = noteFar
+    r.s.gate.store(true)
+    joinThread(t)
+    joinThread(rel)
+    check s.lease.isDone and r.far.subscribes.load == asked
+    check other.set.close().isOk
+    r.done()
+
   test "a lease for each thread over one set, one of them foreign, until the release":
     for round in 0 ..< 5:
       var r = remote(false, admission = false)
