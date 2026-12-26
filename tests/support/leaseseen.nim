@@ -75,9 +75,12 @@ proc events*(s: ptr Seen): seq[uint64] =
 proc count*(s: ptr Seen): int =
   s.n.load
 
+proc mock(h: RouteHandle): ptr MockHandle =
+  cast[ptr MockHandle](h.raw.state)
+
 proc indexOf*(h: RouteHandle): int =
   ## The mock's number of a lease's handle.
-  cast[ptr MockHandle](h.raw.state).index
+  h.mock.index
 
 proc seenEvent*(ev: MeterChangedEvent, user: pointer) {.nimcall, gcsafe, raises: [].} =
   let s = cast[ptr Seen](user)
@@ -99,7 +102,7 @@ proc seenReplaced*(
     s.reopened += 1
   s.oldIndex.store(old.indexOf)
   s.newIndex.store(new.indexOf)
-  if s.rc.handles[new.indexOf].addr.subscriptions > 0:
+  if new.mock.subscriptions > 0: # not by `s.rc`: the lease may be over another binding
     s.movedFirst += 1
   if s.inReplaced != nil:
     s.inReplaced(s)

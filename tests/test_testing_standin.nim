@@ -27,6 +27,9 @@ when defined(posix):
       [ledger_module_types, meter_module_types, watch_module_types]
 
   const
+    MeterDeadlineMs = 3_000
+      ## of a call that must be at the meter when its deadline ends it: the way there
+      ## took more than 300 ms under a sanitizer on a slow machine
     meterVar = "LCN_STANDIN_METER"
     watchVar = "LCN_STANDIN_WATCH"
     ledgerVar = "LCN_STANDIN_LEDGER"
@@ -236,7 +239,7 @@ when defined(posix):
     # [row 3] TIMEOUT without waiting for the provider, the invocation
     # cancelled, and the late answer dropped
     let p = pair(order, "deadline")
-    let b = p.background(3, channel = 23, value = 300)
+    let b = p.background(3, channel = 23, value = MeterDeadlineMs)
     waitUntil(
       "the meter's cancelled file",
       proc(): bool =
@@ -1520,7 +1523,7 @@ when defined(posix):
 
   proc waitLedger() {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
-      ledgerWaited.store(if gLed.lwait(10, 300, 23) == "TIMEOUT": 1 else: 2)
+      ledgerWaited.store(if gLed.lwait(10, MeterDeadlineMs, 23) == "TIMEOUT": 1 else: 2)
 
   standinCase "ledger deadline":
     # `wait` 10 with a deadline against the meter's channel 23, from a thread
