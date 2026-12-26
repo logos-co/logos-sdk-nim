@@ -95,6 +95,9 @@ proc triesAfter(i: var Instance, ms: uint64): int =
         discard s.lease.renewIfDue()
         must s.rc.subscribes.load == asked
     )
+    # The renewal that it may have begun, and then that try, are over before the clock moves.
+    let l = i.seen.lease
+    check soon(l.isIdle)
     i.settle()
     left -= step
     if left == 0:
@@ -281,7 +284,8 @@ suite "confined route lease: opens and renewals in the background (ROUTE-LEASE R
         await s.lease.keepRenewed(noteFailed, 1.milliseconds, s)
     )
     rc.advance(Renewed)
-    check soon(rc.renews.load == 1)
+    check soon(rc.renews.load == 1) # counted before it is answered
+    check soon(s.lease.isIdle)
     rc.renewCode.store(int32(ord(ecNotReady)))
     rc.advance(Renewed)
     check soon(s.invalid.load >= 1)
@@ -370,6 +374,7 @@ suite "confined route lease: calls (ROUTE-LEASE R7)":
     check s.got.load == Cancelled
     rc.pending("establish_route").finish()
     check soon(rc.made.load == 1)
+    check soon(s.lease.isIdle)
     i.settle()
     check rc.preparedOf("read") == 0
     let flies = i.start(

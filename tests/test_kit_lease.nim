@@ -3,7 +3,7 @@
 ## shows are rows of `lcn-conform` (`test_conform_lease`); here are the lease's own: its
 ## clock, its threads, and what happens between two of its steps.
 
-import std/[atomics, importutils, locks, os, sequtils, sets, typedthreads]
+import std/[atomics, importutils, os, sequtils, sets, typedthreads]
 import unittest2
 import logos_sdk/codegen/[consumert, kitrt]
 import logos_sdk/kit/remotereg
@@ -548,14 +548,6 @@ proc publishOne(w: Work) {.thread.} =
   kitEnter()
   {.cast(gcsafe).}:
     w.r.rc.handles[0].addr.deliver(1)
-
-proc isIdle(l: RouteLease): bool =
-  ## Nothing that a use has begun is still to be told or tried. For a test that moves the
-  ## clock while a thread of the lease's tries: the next pause is set at the end of a try.
-  privateAccess(typeof(l[]))
-  acquire(l.lock)
-  result = l.tellFirst == nil and not l.telling
-  release(l.lock)
 
 proc refuse(rc: ptr MockRc, code: ErrorCode) =
   ## What every `subscribe` answers from now on.

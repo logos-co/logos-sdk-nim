@@ -3,7 +3,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[atomics, locks, os]
+import std/[atomics, importutils, locks, os]
 import logos_sdk/kit/lease
 import logos_sdk/codegen/kitrt
 import logos_sdk/testing/generated/meter_module_calls
@@ -74,6 +74,15 @@ proc events*(s: ptr Seen): seq[uint64] =
 
 proc count*(s: ptr Seen): int =
   s.n.load
+
+proc isIdle*(l: RouteLease): bool =
+  ## Nothing that a use has begun still runs, or is still to be told or tried. A test waits
+  ## for it before it moves the clock: the new end is set at the end of a renewal, and the
+  ## next pause at the end of a try [G1417].
+  privateAccess(typeof(l[]))
+  acquire(l.lock)
+  result = not l.renewing and l.tellFirst == nil and not l.telling
+  release(l.lock)
 
 proc mock(h: RouteHandle): ptr MockHandle =
   cast[ptr MockHandle](h.raw.state)

@@ -1282,11 +1282,12 @@ suite "route leases over a remote binding: threads":
         sleep(2)
         r.far.advance(Validity - 1_000)
         r.far.publish(1)
+      check soon(served.load > 0) # the threads may not have run yet
       check release(r.binding).isOk
       for t in ts.mitems:
         joinThread(t)
       check bad.load == 0
-      check served.load > 0 and over.load == 5
+      check over.load == 5
       for w in ws:
         check w.seen.ended.load == 1 and w.seen.subEnded.load == 1
         check w.seen.told == @["subscription " & Gone, "lease " & Gone]
