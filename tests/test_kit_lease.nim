@@ -3,7 +3,7 @@
 ## shows are rows of `lcn-conform` (`test_conform_lease`); here are the lease's own: its
 ## clock, its threads, and what happens between two of its steps.
 
-import std/[atomics, importutils, os, sequtils, sets, typedthreads]
+import std/[atomics, importutils, locks, os, sequtils, sets, typedthreads]
 import unittest2
 import logos_sdk/codegen/[consumert, kitrt]
 import logos_sdk/kit/remotereg
@@ -549,6 +549,14 @@ proc publishOne(w: Work) {.thread.} =
   {.cast(gcsafe).}:
     w.r.rc.handles[0].addr.deliver(1)
 
+proc isIdle(l: RouteLease): bool =
+  ## Nothing that a use has begun is still to be told or tried. For a test that moves the
+  ## clock while a thread of the lease's tries: the next pause is set at the end of a try.
+  privateAccess(typeof(l[]))
+  acquire(l.lock)
+  result = l.tellFirst == nil and not l.telling
+  release(l.lock)
+
 proc refuse(rc: ptr MockRc, code: ErrorCode) =
   ## What every `subscribe` answers from now on.
   rc.subscribeCode.store(int32(ord(code)))
@@ -837,7 +845,8 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
           s.rc.advance(1_000)
           if s.lease.renewIfDue().isErr:
             s.got.store(-1)
-          sleep(5)
+          if not soon(s.lease.isIdle):
+            s.got.store(-2)
       r.rc.handles[1].addr.deliver(1)
       check user.got.load == 0
       if stays:
@@ -884,17 +893,21 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
     check soon(r.seen.got.load == 1)
     r.rc.refuse(ecMethodNotFound)
     r.replace()
-    check soon(r.rc.subscribes.load == 2)
+    check soon(r.lease.isIdle)
+    check r.rc.subscribes.load == 2
     r.rc.subscribeCode.store(0)
     # Another one is tried again meanwhile, on a thread of the lease's while that runs.
     discard r.lease.listen(other)
     r.rc.refuse(ecNotReady)
     r.replace()
-    check soon(r.rc.subscribes.load == 5) # both, as at each move
+    check soon(r.lease.isIdle)
+    check r.rc.subscribes.load == 5 # both, as at each move
     discard r.triesAfter(1_000)
-    check soon(r.rc.subscribes.load == 6)
+    check soon(r.lease.isIdle)
+    check r.rc.subscribes.load == 6
     discard r.triesAfter(2_000)
-    check soon(r.rc.subscribes.load == 7)
+    check soon(r.lease.isIdle)
+    check r.rc.subscribes.load == 7
     check r.seen.subEnded.load == 0
     r.seen.gate.store(true)
     joinThread(t)
