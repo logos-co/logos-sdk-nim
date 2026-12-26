@@ -1224,6 +1224,39 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     check rc.made.load == 1 and rc.closes.load == 1
 
 suite "route leases over a remote binding: threads":
+  test "a lease that a release has ended tries no refused resubscription [G1417]":
+    # It holds its handle still, for a renewal that runs, and the pause is over.
+    var r = remote(false)
+    r.open()
+    r.far.handles[0].addr.endHandle(ecNotReady)
+    r.far.subscribeCode.store(ord(ecNotReady))
+    check r.use() == 0
+    let asked = r.far.subscribes.load
+    r.s.gate.store(false)
+    r.s.got.store(0)
+    r.far.hook = holdRenewal
+    var t: Thread[S]
+    createThread(t, renewsNow, r.s)
+    let s = r.s
+    check soon(s.got.load == 77)
+    var rel: Thread[RemoteBinding]
+    proc releaser(b: RemoteBinding) {.thread.} =
+      kitEnter()
+      must release(b).isOk
+
+    createThread(rel, releaser, r.binding)
+    check soon(s.lease.renewIfDue().isErr) # the release has ended it
+    check r.far.handles[1].releases.load == 0
+    check r.far.subscribes.load == asked
+    r.far.advance(1_000)
+    check r.s.lease.renewIfDue().error.code == ecNotReady
+    check r.far.subscribes.load == asked
+    r.far.hook = noteFar
+    r.s.gate.store(true)
+    joinThread(t)
+    joinThread(rel)
+    r.done()
+
   test "a lease for each thread over one set, one of them foreign, until the release":
     for round in 0 ..< 5:
       var r = remote(false, admission = false)

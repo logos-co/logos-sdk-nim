@@ -1726,7 +1726,8 @@ proc carryIfDue(l: RouteLease): bool =
   ## [ROUTE-LEASE R6; G1417] A use tries again what is not on the current handle, once its
   ## pause is over: a renewal that keeps the handle makes no replacement, so that alone
   ## would leave it silent. True when there is something to tell. Before the use holds the
-  ## handle, on which the subscription is then made without a wait.
+  ## handle, on which the subscription is then made without a wait. Not in a lease that is
+  ## over, which holds its handle still while a release waits for a renewal (R11).
   acquire(l.lock)
   let waits = l.carryAt.isSome
   release(l.lock)
@@ -1734,7 +1735,7 @@ proc carryIfDue(l: RouteLease): bool =
     return false
   let t = l.now
   acquire(l.lock)
-  if l.carryAt.isSome and t.mono >= l.carryAt.unsafeGet and not l.closed and
+  if l.carryAt.isSome and t.mono >= l.carryAt.unsafeGet and not (l.isOver or l.closed) and
       l.hasHandle(nil):
     result = true
     l.carryAt = Opt.none(uint64)
