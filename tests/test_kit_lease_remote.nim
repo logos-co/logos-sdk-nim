@@ -977,6 +977,37 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     check r.near.closes.load == 1 and r.near.handles[0].releases.load == 1
     check failures.load == 0
 
+  test "a set's close that the stop overtakes still has its lease":
+    # The stop has the lease before the close takes it out of the list, and has ended it
+    # before the close gives it up.
+    var r = remote(confined = false)
+    r.ownSet()
+    for flag in [addr dropping, addr running, addr ran, addr stopped]:
+      flag[].store(false)
+    frees.store(0)
+    finalsPause = proc(what: cstring) {.nimcall, gcsafe, raises: [].} =
+      if what == "run":
+        running.store(true)
+        must soon(dropping.load)
+      elif what == "drop" and not dropping.exchange(true):
+        must soon(running.load)
+      elif what == "ran":
+        ran.store(true)
+      elif what == "forget":
+        must soon(ran.load) and frees.load == 0
+      elif what == "last":
+        frees += 1
+    var t: Thread[S]
+    var stop: Thread[ptr LogosModuleContext]
+    createThread(stop, stops, r.ctx)
+    check soon(running.load)
+    createThread(t, closesSet, r.s)
+    joinThread(t)
+    joinThread(stop)
+    finalsPause = nil
+    check ran.load and frees.load == 1 and failures.load == 0
+    check r.near.closes.load == 1 and r.near.handles[0].releases.load == 1
+
   test "a subscription that was refused, but not ended at the binding, is not known":
     # The admission ends while it is made. Its memory stays, since the binding still has
     # it, and the lease's does not.
@@ -1107,6 +1138,9 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     )
     r.s.gate.store(true)
     joinThread(stop)
+    # Its set still has it, and nothing else does.
+    check frees.load == 0 and r.s.lease.isDone
+    check r.s.set.close().isOk
     finalsPause = nil
     check frees.load == 1 and failures.load == 0
     for k in 0 ..< 2:

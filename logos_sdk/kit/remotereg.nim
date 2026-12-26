@@ -348,9 +348,9 @@ when defined(lcnTestHooks):
   var finalsPause*: proc(what: cstring) {.nimcall, gcsafe, raises: [].}
     ## Test hook, for what must not meet: "run" before `endRegistry` runs a final and
     ## "ran" after it, "wait" before it waits for one that another thread is freeing (this
-    ## one under the registry's lock), "drop" before `dropFinal` takes one out. Two are in
-    ## `kit/lease`: "enter" before a use takes its reference, under the leases' lock, and
-    ## "last" when the last reference has gone.
+    ## one under the registry's lock), "drop" before `dropFinal` takes one out. Three are in
+    ## `kit/lease`: "enter" before a use takes its reference, under the leases' lock,
+    ## "forget" before a set's close gives up its own, and "last" when the last has gone.
 
 template pauseAt*(what: static cstring) =
   when defined(lcnTestHooks):

@@ -207,7 +207,8 @@ type
     clock: LeaseClock
     user: pointer
     refs: Atomic[int] ## the set's, one for each use, job, thread and task
-    forgotten: Atomic[bool] ## the set's reference is gone
+    forgotten: Atomic[bool]
+      ## no use begins any more: its set's close gives it up, or its module has stopped
 
     lock: Lock
     changed: Cond ## with `lock`: whatever a wait below asks for
@@ -2786,12 +2787,6 @@ proc guestWindDown(p: pointer, mayWait: bool): bool {.nimcall, gcsafe, raises: [
   release(l.lock)
   true
 
-proc forgetLease(l: RouteLease) =
-  ## The set's reference, once.
-  if l.forgotten.exchange(true):
-    return
-  l.leave()
-
 proc guestForget(p: pointer) {.nimcall, gcsafe, raises: [].} =
   let l = cast[RouteLease](p)
   if not l.dispatch.confined:
@@ -2801,7 +2796,9 @@ proc guestForget(p: pointer) {.nimcall, gcsafe, raises: [].} =
     dropFinal(l.registry, addr l.final)
     l.registry = nil
     release(l.lock)
-  l.forgetLease()
+  pauseAt("forget")
+  l.forgotten.store(true)
+  l.leave()
 
 proc leaseOf(f: ptr Final): RouteLease =
   cast[RouteLease](cast[uint](f) - uint(offsetOf(RouteLeaseObj, final)))
@@ -2816,7 +2813,9 @@ proc holdLease(f: ptr Final): bool {.nimcall, gcsafe, raises: [].} =
 proc finalLease(f: ptr Final) {.nimcall, gcsafe, raises: [].} =
   ## [ROUTE-LEASE R8] The module stops, its threads are joined, and something of the lease
   ## is left: nobody closed it, or a call or a use is still under way. After `holdLease`.
-  ## Not on the module thread.
+  ## Not on the module thread. The set's reference is not given up here: its close may run
+  ## beside this, or come later, and has only a pointer. So a lease in a set that nobody
+  ## closes stays in memory with it.
   let l = leaseOf(f)
   acquire(l.lock)
   l.moduleGone = true
@@ -2835,7 +2834,7 @@ proc finalLease(f: ptr Final) {.nimcall, gcsafe, raises: [].} =
       break
     runClosed(addr k.task, true)
   l.releaseDeferred()
-  l.forgetLease()
+  l.forgotten.store(true)
   l.leave()
 
 var guestOps = GuestOps(
