@@ -2173,7 +2173,9 @@ proc subscribeCarried*(
   if onEvent.isNil:
     return err(failure(ecInvalidParams, "a null event handler"))
   let h = ?l.take(Need())
-  ?l.enter()
+  l.enter().isOkOr:
+    untake(h) # its set's close came between
+    return err(error)
   let s = cast[ptr LeaseSubObj](allocShared0(sizeof(LeaseSubObj)))
   s.lease = l
   s.refs.store(2) # the lease's, and this procedure's

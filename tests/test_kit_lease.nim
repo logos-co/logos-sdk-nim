@@ -3,7 +3,7 @@
 ## shows are rows of `lcn-conform` (`test_conform_lease`); here are the lease's own: its
 ## clock, its threads, and what happens between two of its steps.
 
-import std/[atomics, os, sequtils, sets, typedthreads]
+import std/[atomics, importutils, os, sequtils, sets, typedthreads]
 import unittest2
 import logos_sdk/codegen/[consumert, kitrt]
 import logos_sdk/kit/remotereg
@@ -1181,19 +1181,33 @@ proc askLeft(w: Work) {.thread.} =
     if w.lease.leftMs.isSome:
       w.served[] += 1
 
+proc holds(h: RouteHandle): tuple[uses, refs: int] =
+  ## What keeps the handle's memory: the uses, and all references with them.
+  privateAccess(typeof(h[]))
+  (h.busy.load, h.refs.load)
+
+proc listenOnce(w: Work) {.thread.} =
+  kitEnter()
+  {.cast(gcsafe).}:
+    if w.lease.subscribe(
+      MeterChangedEvent, seenEvent, seenSubEnd, seenInvalid, w.r.seen
+    ).isOk:
+      w.served[] += 1
+
 proc renewNow(w: Work) {.thread.} =
   kitEnter()
   {.cast(gcsafe).}:
     discard w.lease.renewNow()
 
-var pauses: tuple[entering, go: Atomic[bool], freed: Atomic[int]]
-  ## What a pause has seen: a use before it takes its reference, and how often a last
-  ## reference went.
+var pauses: tuple[entering, go: Atomic[bool], freed, uses: Atomic[int]]
+  ## What a pause has seen: a use before it takes its reference, how often a last
+  ## reference went, and how many uses came.
 
 proc reset(p: var typeof(pauses)) =
   p.entering.store(false)
   p.go.store(false)
   p.freed.store(0)
+  p.uses.store(0)
 
 suite "route lease: threads (ROUTE-LEASE R8) [G348]":
   test "one renewal serves every use that waits for it":
@@ -1449,6 +1463,32 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
     check closed.load == 1 and served.load == 0
     check pauses.freed.load == 1
     check r.rc.handles[0].releases.load == 1
+
+  test "a subscription beside its set's close gives its handle back":
+    # It has a handle for its use, and the lease goes before the subscription holds it.
+    let r = rig()
+    let mine = r.lease.take(Need()).expect("a handle") # keeps the memory to look at
+    check mine.holds.uses == 1
+    pauses.reset()
+    finalsPause = proc(what: cstring) {.nimcall, gcsafe, raises: [].} =
+      if what == "enter" and pauses.uses.fetchAdd(1) == 1: # the first took the handle
+        pauses.entering.store(true)
+        discard soon(pauses.freed.load > 0)
+      elif what == "last":
+        pauses.freed += 1
+    var closed, served: Atomic[int]
+    var t, u: Thread[Work]
+    createThread(t, listenOnce, Work(r: r, lease: r.lease, served: addr served))
+    check soon(pauses.entering.load)
+    createThread(u, closeSet, Work(r: r, lease: r.lease, served: addr closed))
+    joinThread(t)
+    joinThread(u)
+    finalsPause = nil
+    check closed.load == 1 and served.load == 0
+    check pauses.freed.load == 1
+    check r.rc.handles[0].releases.load == 1
+    check mine.holds == (uses: 1, refs: 1)
+    untake(mine)
 
   test "an unsubscribe beside the end of its lease's last use finds nothing":
     let r = rig()
