@@ -1770,6 +1770,7 @@ suite "route lease: threads (ROUTE-LEASE R8) [G348]":
     var t, u: Thread[Work]
     createThread(t, listenOnce, Work(r: r, lease: r.lease, served: addr served))
     check soon(pauses.entering.load)
+    check mine.holds.uses == 2 # the paused subscription has its handle
     createThread(u, closeSet, Work(r: r, lease: r.lease, served: addr closed))
     joinThread(t)
     joinThread(u)
