@@ -330,6 +330,11 @@ let changes = ?lease.subscribe(MeterChangedEvent, onChanged, user = state)
   `onEnd` hears only the subscription's own end or the lease's, never a handle's. `unsubscribe` it once. An
   event may come twice at a new handle, and nothing is replayed: read the state again where that matters.
   What you subscribed on a handle yourself you move in `onReplaced(old, new, reopened, user)`.
+  When the new handle refuses the subscription with NOT_AUTHORISED, NOT_READY or TRANSPORT_ERROR, the lease
+  tries again: at the next new handle, and at a use after 1 s, then 2 s, up to 30 s. The old handle's part
+  delivers until that handle ends. After that a refusal ends the subscription when it is at least the fifth
+  in a row and comes 15 s or more after the first; `onEnd` hears its code (G1417). So with a use each second
+  you hear of it after about 15 s. Any other refusal ends it at once.
 - **A module that only listens** makes no calls, so nothing renews for it. Call `lease.renewIfDue()` about
   once a second, and act on its failure: it is the only sign that the lease has nothing for you.
   `lease.renewNow()` renews although nothing is due, for a provider that ends an admission without traffic.

@@ -1138,6 +1138,13 @@ proc forgetHandle*(h: RouteHandle) =
   release(regLock)
   dropHandleRef(h)
 
+proc isCutOff*(h: RouteHandle): bool =
+  ## [ROUTE-LEASE R6; DECISIONS G1417] Nothing comes from the leased handle `h` any more:
+  ## its end was reported [SPEC INTERFACE l.1435], or it was released.
+  acquire(regLock)
+  result = not liveHandles.contains(h) or h.ended.isSome
+  release(regLock)
+
 proc holdHandle*(h: RouteHandle) =
   ## Counts a use of a leased handle that has not begun yet, for `isIdle`, and keeps
   ## the handle's memory. While the handle cannot be released, or its lease keeps it.

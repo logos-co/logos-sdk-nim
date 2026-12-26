@@ -83,6 +83,8 @@ type
     validity*: Atomic[uint64] ## 0: routes without `expires_at`
     session*: Atomic[Session]
     establishCode*, renewCode*, materializeCode*: Atomic[int32]
+    subscribeCode*: Atomic[int32] ## of every handle
+    subscribes*: Atomic[int] ## how often one was asked for, on any handle
     establishes*, renews*, closes*, materializing*, releases*, connects*: Atomic[int]
     manual*: Atomic[bool]
       ## prepared Runtime Control calls wait for `finish`; else they complete in `submit`
@@ -471,8 +473,10 @@ proc routeSubscribe(
     outId: ptr LogosSubscriptionId,
 ): LogosResult {.cdecl, gcsafe, raises: [].} =
   let h = handleOf(route)
-  if h.subscribeCode.load != 0:
-    return fail(h.subscribeCode.load)
+  h.rc.subscribes += 1
+  for code in [h.subscribeCode.load, h.rc.subscribeCode.load]:
+    if code != 0:
+      return fail(code)
   acquire(h.lock)
   inc h.lastSub
   outId[] = h.lastSub

@@ -80,6 +80,26 @@ proc replaceNow(s: S) =
   let h = s.lease.handle().expect("a handle")
   must s.lease.handleInstead(h).isErr
 
+proc triesAfter(i: var Instance, ms: uint64): int =
+  ## How often a resubscription was tried once `ms` more have passed, with a use at least
+  ## every second.
+  var left = ms
+  while true:
+    let step = min(left, 1_000)
+    i.seen.rc.advance(step)
+    i.run(
+      proc(s: S) {.nimcall, gcsafe, raises: [].} =
+        # [ROUTE-LEASE R8; G1417] A try may wait, so it is a task of its own, not a part of
+        # the use.
+        let asked = s.rc.subscribes.load
+        discard s.lease.renewIfDue()
+        must s.rc.subscribes.load == asked
+    )
+    i.settle()
+    left -= step
+    if left == 0:
+      return i.seen.rc.subscribes.load - 1
+
 proc noteFailed(code: ErrorCode, user: pointer) {.nimcall, gcsafe, raises: [].} =
   let s = cast[S](user)
   s.invalid += 1
@@ -395,6 +415,37 @@ suite "confined route lease: callbacks (ROUTE-LEASE R6, R12)":
     check soon(s.count == 2)
     check s.events == @[1'u64, 2]
     check s.subEnded.load == 0
+    i.done()
+
+  test "a refused resubscription is tried again, and a refusal that stays is told [G1417]":
+    var (i, rc, s) = made()
+    i.runAsync(readOnce)
+    i.run(listenHere)
+    rc.subscribeCode.store(int32(ord(ecNotReady)))
+    rc.handles[0].addr.endHandle(ecNotReady)
+    check i.triesAfter(0) == 1
+    check i.triesAfter(999) == 1
+    check i.triesAfter(1) == 2
+    check i.triesAfter(2_000) == 3
+    rc.subscribeCode.store(0)
+    check i.triesAfter(4_000) == 4
+    check rc.handles[1].addr.subscriptions == 1
+    rc.publish(1)
+    check soon(s.count == 1)
+    check i.triesAfter(100_000) == 4
+    rc.subscribeCode.store(int32(ord(ecTransport)))
+    rc.handles[1].addr.endHandle(ecNotReady)
+    for (ms, tries) in [(0, 5), (1_000, 6), (2_000, 7), (4_000, 8), (7_999, 8)]:
+      check i.triesAfter(uint64(ms)) == tries
+    check s.subEnded.load == 0
+    rc.subscribeCode.store(int32(ord(ecNotAuthorised)))
+    check i.triesAfter(1) == 9
+    check soon(s.subEnded.load == 1)
+    check s.subEndCode.load == ord(ecNotAuthorised)
+    check i.triesAfter(100_000) == 9
+    rc.subscribeCode.store(0)
+    check i.triesAfter(100_000) == 9
+    check s.subEnded.load == 1
     i.done()
 
   test "events in order across many moves, none lost":

@@ -549,6 +549,31 @@ proc publishOne(w: Work) {.thread.} =
   {.cast(gcsafe).}:
     w.r.rc.handles[0].addr.deliver(1)
 
+proc refuse(rc: ptr MockRc, code: ErrorCode) =
+  ## What every `subscribe` answers from now on.
+  rc.subscribeCode.store(int32(ord(code)))
+
+proc triesAfter(r: Rig, ms: uint64): int =
+  ## How often a resubscription was tried once `ms` more have passed, with a use at least
+  ## every second.
+  var left = ms
+  while true:
+    let step = min(left, 1_000)
+    r.rc.advance(step)
+    check r.lease.renewIfDue().isOk
+    left -= step
+    if left == 0:
+      return r.rc.subscribes.load - 1
+
+proc goesOn(r: Rig): bool =
+  ## Its subscription's end was not told, nor will be.
+  sleep(20)
+  r.seen.subEnded.load == 0
+
+proc endedWith(r: Rig, code: ErrorCode): bool =
+  ## Its subscription's end was told, once.
+  soon(r.seen.subEnded.load == 1) and r.seen.subEndCode.load == ord(code)
+
 suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
   test "stays on its handle across a renewal, and moves before the hook":
     let r = rig()
@@ -588,7 +613,7 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
     check sub.unsubscribe().isOk
     r.done()
 
-  test "a resubscription that is refused is tried again, unless for good":
+  test "a resubscription that is refused is tried at the next move, unless for good":
     let r = rig()
     discard r.lease.listen(r.seen)
     proc refuseWith(r: Rig, code: ErrorCode) =
@@ -612,6 +637,271 @@ suite "route lease: subscriptions it carries (ROUTE-LEASE R6)":
     check soon(r.seen.subEnded.load == 1)
     check r.seen.subEndCode.load == ord(ecMethodNotFound)
     r.rc.hook = nil
+    r.done()
+
+  test "a refused resubscription is tried again on a handle that stays [G1417]":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    r.rc.refuse(ecNotReady)
+    r.rc.handles[0].addr.endHandle(ecNotReady)
+    check r.triesAfter(0) == 1
+    check r.triesAfter(999) == 1
+    check r.triesAfter(1) == 2
+    check r.triesAfter(1_999) == 2
+    check r.triesAfter(1) == 3
+    check r.rc.handles[0].releases.load == 1
+    r.rc.subscribeCode.store(0)
+    check r.triesAfter(3_999) == 3
+    check r.triesAfter(1) == 4
+    check r.rc.handles[1].addr.subscriptions == 1
+    r.rc.handles[1].addr.deliver(1)
+    check r.seen.events == @[1'u64]
+    check r.triesAfter(100_000) == 4
+    check r.rc.made.load == 2
+    # The next time begins with the short pause again, and with the count.
+    r.rc.refuse(ecTransport)
+    r.rc.handles[1].addr.endHandle(ecTransport)
+    check r.triesAfter(0) == 5
+    check r.triesAfter(1_000) == 6 # the fifth refusal, but only the second in a row
+    r.rc.subscribeCode.store(0)
+    check r.triesAfter(2_000) == 7
+    r.rc.handles[2].addr.deliver(2)
+    check r.seen.events == @[1'u64, 2]
+    check r.goesOn
+    r.done()
+
+  test "a refusal that stays ends it, at the fifth in a row and after 15 s [G1417]":
+    for (code, last) in [
+      (ecNotAuthorised, ecNotReady),
+      (ecNotReady, ecTransport),
+      (ecTransport, ecNotAuthorised),
+    ]:
+      let r = rig()
+      discard r.lease.listen(r.seen)
+      r.rc.refuse(code)
+      r.rc.handles[0].addr.endHandle(ecNotReady)
+      for (ms, tries) in [(0, 1), (1_000, 2), (2_000, 3), (4_000, 4), (7_999, 4)]:
+        check r.triesAfter(uint64(ms)) == tries
+      check r.goesOn
+      r.rc.refuse(last)
+      check r.triesAfter(1) == 5
+      check r.endedWith(last)
+      check r.triesAfter(100_000) == 5
+      r.rc.subscribeCode.store(0)
+      check r.triesAfter(100_000) == 5
+      check r.endedWith(last)
+      r.done()
+
+  test "a refusal that stays, beside an old handle that ended and is kept [G1417]":
+    # A call keeps it, so it is not released, and the tries are made on a thread of the
+    # lease's. Nothing comes from it any more all the same.
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    r.rc.manual.store(true)
+    let user = newSeen(r.rc)
+    let c =
+      r.lease.prepareInvoke(MeterReadRequest(channel: 1), noted, user).expect("a call")
+    r.rc.refuse(ecNotReady)
+    r.rc.handles[0].addr.endHandle(ecNotReady)
+    check soon(
+      block:
+        r.rc.advance(1_000)
+        r.lease.renewIfDue().isOk and r.seen.subEnded.load == 1
+    )
+    check r.rc.subscribes.load - 1 == 5
+    check r.rc.handles[0].releases.load == 0
+    check r.endedWith(ecNotReady)
+    check c.release().isOk
+    r.done()
+
+  test "a refusal that stays, with a use every 10 s [G1417]":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    r.rc.refuse(ecNotReady)
+    r.rc.handles[0].addr.endHandle(ecNotReady)
+    check r.triesAfter(0) == 1
+    for tries in 2 .. 5:
+      check r.goesOn
+      r.rc.advance(10_000)
+      check r.lease.renewIfDue().isOk
+      check r.rc.subscribes.load - 1 == tries
+    check r.endedWith(ecNotReady)
+    r.done()
+
+  test "refusals at replacements in a moment end nothing before the 15 s [G1417]":
+    for atAUse in [true, false]:
+      let r = rig()
+      discard r.lease.listen(r.seen)
+      r.rc.refuse(ecNotReady)
+      r.rc.handles[0].addr.endHandle(ecNotReady)
+      check r.triesAfter(0) == 1
+      for tries in 2 .. 6:
+        r.rc.advance(100)
+        r.replace()
+        check r.rc.subscribes.load - 1 == tries
+      check r.rc.handles[0].releases.load == 1
+      check r.goesOn
+      if atAUse:
+        check r.triesAfter(29_999) == 6 # each of the six doubled the pause
+        check r.goesOn
+        check r.triesAfter(1) == 7
+      else:
+        r.rc.advance(14_499)
+        r.replace()
+        check r.rc.subscribes.load - 1 == 7
+        check r.goesOn
+        r.rc.advance(1)
+        r.replace()
+        check r.rc.subscribes.load - 1 == 8
+      check r.endedWith(ecNotReady)
+      r.done()
+
+  test "one try is for all that wait, and doubles the pause once [G1417]":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    var others: seq[ptr Seen]
+    for _ in 0 ..< 8:
+      others.add newSeen(r.rc)
+      discard r.lease.listen(others[^1])
+    r.rc.refuse(ecNotReady)
+    r.rc.handles[0].addr.endHandle(ecNotReady)
+    for (ms, tries) in [(0, 9), (999, 9), (1, 18), (1_999, 18), (1, 27), (3_999, 27)]:
+      check r.triesAfter(uint64(ms)) - 8 == tries
+    r.rc.subscribeCode.store(0)
+    check r.triesAfter(1) - 8 == 36
+    check r.rc.handles[1].addr.subscriptions == 9
+    r.rc.handles[1].addr.deliver(1)
+    check r.goesOn
+    for s in others & r.seen:
+      check s.events == @[1'u64]
+      check s.subEnded.load == 0
+    r.done()
+
+  test "a refused open makes no try, and counts nothing [G1417]":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    r.rc.refuse(ecNotReady)
+    r.rc.handles[0].addr.endHandle(ecNotReady)
+    check r.triesAfter(0) == 1
+    r.rc.renewCode.store(int32(ord(ecNotReady)))
+    r.rc.establishCode.store(int32(ord(ecNotReady)))
+    r.rc.handles[1].addr.endHandle(ecNotReady)
+    for _ in 0 ..< 100:
+      r.rc.advance(1_000)
+      check r.lease.renewIfDue().isErr
+    check r.rc.subscribes.load - 1 == 1
+    check r.goesOn
+    r.rc.renewCode.store(0)
+    r.rc.establishCode.store(0)
+    check r.triesAfter(0) == 2
+    check r.triesAfter(1_999) == 2
+    r.rc.subscribeCode.store(0)
+    check r.triesAfter(1) == 3
+    r.rc.last.deliver(1)
+    check r.seen.events == @[1'u64]
+    check r.goesOn
+    r.done()
+
+  test "a close in the pause is the last of it [G1417]":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    r.rc.refuse(ecNotReady)
+    r.rc.handles[0].addr.endHandle(ecNotReady)
+    check r.triesAfter(0) == 1
+    check r.triesAfter(1_000) == 2
+    check r.lease.close().isOk
+    for _ in 0 ..< 100:
+      r.rc.advance(1_000)
+      check r.lease.renewIfDue().isErr
+    check r.rc.subscribes.load - 1 == 2
+    check r.goesOn
+    r.done()
+
+  test "with uses in a handler only, the tries are made outside it and count [G1417]":
+    # [ROUTE-LEASE R7] Inside it this SDK would refuse them.
+    for stays in [false, true]:
+      let r = rig()
+      let user = newSeen(r.rc)
+      user.lease = r.lease
+      discard r.lease.listen(r.seen)
+      r.rc.refuse(ecNotReady)
+      r.rc.handles[0].addr.endHandle(ecNotReady)
+      check r.triesAfter(0) == 1
+      r.rc.subscribeCode.store(0)
+      discard r.lease.listen(user)
+      check r.rc.subscribes.load == 3
+      if stays:
+        r.rc.refuse(ecTransport)
+      user.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+        for _ in 0 ..< 15:
+          s.rc.advance(1_000)
+          if s.lease.renewIfDue().isErr:
+            s.got.store(-1)
+          sleep(5)
+      r.rc.handles[1].addr.deliver(1)
+      check user.got.load == 0
+      if stays:
+        check soon(r.rc.subscribes.load == 7)
+        check r.endedWith(ecTransport)
+      else:
+        check soon(r.rc.handles[1].addr.subscriptions == 2)
+        check r.rc.subscribes.load == 4
+        user.inEvent = nil
+        r.rc.handles[1].addr.deliver(2)
+        check soon(r.seen.events == @[2'u64])
+        check r.goesOn
+      r.done()
+
+  test "a refused resubscription waits while the old part delivers [G1417]":
+    let r = rig()
+    discard r.lease.listen(r.seen)
+    r.rc.refuse(ecNotReady)
+    r.replace()
+    var tries = 1
+    for pause in [1_000'u64, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]:
+      check r.triesAfter(pause - 1) == tries
+      inc tries
+      check r.triesAfter(1) == tries
+    check r.rc.handles[0].addr.subscriptions == 1
+    r.rc.handles[0].addr.deliver(1)
+    check r.seen.events == @[1'u64]
+    r.rc.handles[0].addr.endHandle(ecNotAuthorised)
+    check r.triesAfter(29_999) == tries
+    check r.goesOn
+    check r.triesAfter(1) == tries + 1
+    check r.endedWith(ecNotReady)
+    r.done()
+
+  test "one that has its end, and a handler that runs, is not tried again [G1417]":
+    let r = rig()
+    let other = newSeen(r.rc)
+    discard r.lease.listen(r.seen)
+    r.seen.inEvent = proc(s: ptr Seen) {.nimcall, gcsafe, raises: [].} =
+      s.got.store(1)
+      s.awaitGate()
+    var t: Thread[Work]
+    createThread(t, publishOne, Work(r: r))
+    check soon(r.seen.got.load == 1)
+    r.rc.refuse(ecMethodNotFound)
+    r.replace()
+    check soon(r.rc.subscribes.load == 2)
+    r.rc.subscribeCode.store(0)
+    # Another one is tried again meanwhile, on a thread of the lease's while that runs.
+    discard r.lease.listen(other)
+    r.rc.refuse(ecNotReady)
+    r.replace()
+    check soon(r.rc.subscribes.load == 5) # both, as at each move
+    discard r.triesAfter(1_000)
+    check soon(r.rc.subscribes.load == 6)
+    discard r.triesAfter(2_000)
+    check soon(r.rc.subscribes.load == 7)
+    check r.seen.subEnded.load == 0
+    r.seen.gate.store(true)
+    joinThread(t)
+    check soon(r.seen.subEnded.load == 1)
+    check r.seen.subEndCode.load == ord(ecMethodNotFound)
+    check r.rc.subscribes.load == 7
+    check other.subEnded.load == 0
     r.done()
 
   test "an unsubscribe inside its own handler is the last of it":

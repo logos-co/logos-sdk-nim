@@ -55,6 +55,15 @@ const
   LeaseRetiredKept* = 4
     ## [ROUTE-LEASE R5; IMPL] How many replaced handles that have not ended a lease
     ## keeps.
+  LeaseCarryPauseMs* = 1_000'u64
+    ## [ROUTE-LEASE R6; DECISIONS G1417; IMPL] The pause before refused resubscriptions
+    ## are tried again. It doubles for each try that left one refused, up to
+    ## `LeaseCarryPauseMaxMs`.
+  LeaseCarryPauseMaxMs* = 30_000'u64
+  LeaseCarryRefusals* = 5
+    ## [The same] A subscription to which nothing comes any more ends at so many refusals
+    ## in a row, `LeaseCarryEndMs` or more after the first of them.
+  LeaseCarryEndMs* = 15_000'u64
   LeaseEventsKept* = 1024
     ## [DECISIONS G339; IMPL] In a plain module: how many events of one part of a
     ## subscription wait for its handler, before one more ends the subscription. As many
@@ -246,6 +255,10 @@ type
     tellTask: TaskNode
 
     subs: ptr LeaseSubObj ## R6: the subscriptions made through the lease
+    carryAt: Opt[uint64]
+      ## when a use tries again what is not on `current`, on the monotonic clock [G1417]
+    carryPause: uint64 ## before the time after that; 0: the first
+    carryRefused: bool ## the try that is made now has left one refused
     closeCalls: int ## `close_route` calls that were not answered
     holdsGate: bool ## R11: the binding's release waits for `renewing` and `closeCalls`
     closing: ptr CloseCall ## those of the module thread
@@ -292,6 +305,8 @@ type
     on: RouteHandle ## `part`'s
     target: RouteHandle ## while it moves, the new part's
     tried: RouteHandle ## the last handle it was, or could not be, moved to
+    refused: int ## how often in a row; this and the next are the mover's
+    refusedAt: uint64 ## the first time, on the monotonic clock
     # A plain module's: its handlers run on the binding's threads.
     moving: bool ## events wait until the old part is ended
     running: bool ## a thread runs the handler, or the end callback
@@ -1575,12 +1590,27 @@ proc carryOne(s: ptr LeaseSubObj, to: RouteHandle, mayWait: bool): bool =
   s.tried = to
   s.target = to
   old = s.part
+  let on = s.on
   release(s.lock)
   let next = s.make(s, to)
   if next.isErr:
     let code = next.unsafeError.code
-    if not carryAgain(code):
-      # Any other refusal ends the subscription, with that code, after its events.
+    var ends = true
+    if carryAgain(code):
+      let t = s.lease.now.mono
+      if s.refused == 0:
+        s.refusedAt = t
+      inc s.refused
+      ends =
+        s.refused >= LeaseCarryRefusals and t >= msAfter(s.refusedAt, LeaseCarryEndMs) and
+        on.isCutOff
+      if not ends:
+        acquire(s.lease.lock)
+        s.lease.carryRefused = true
+        release(s.lease.lock)
+    if ends:
+      # Any other refusal ends the subscription, with that code, after its events. So does
+      # one that stays, once nothing comes from the old handle any more [G1417].
       if retire(old).isErr:
         s.keep()
       acquire(s.lock)
@@ -1591,6 +1621,7 @@ proc carryOne(s: ptr LeaseSubObj, to: RouteHandle, mayWait: bool): bool =
       release(s.lock)
     s.moved(onHelper = mayWait)
     return true
+  s.refused = 0
   if retire(old).isErr:
     s.keep()
   acquire(s.lock)
@@ -1640,6 +1671,11 @@ proc finishSub(s: ptr LeaseSubObj, code: ErrorCode, mayWait: bool): bool =
 type SubFilter = enum
   sfOpen ## not over, or a handler of it still runs on another thread
   sfUntried ## and not moved to the handle yet
+  sfBehind ## goes on, and is not on the handle
+
+func isBehind(s: ptr LeaseSubObj, h: RouteHandle): bool =
+  ## Under `s.lock`.
+  not s.over and not s.ending and s.on != h
 
 proc nextSub(l: RouteLease, which: SubFilter, to: RouteHandle): ptr LeaseSubObj =
   ## One of the lease's subscriptions, with a reference; nil when none is left, or the
@@ -1655,12 +1691,61 @@ proc nextSub(l: RouteLease, which: SubFilter, to: RouteHandle): ptr LeaseSubObj 
           not s.over or (s.running and not s.confined and not s.insideSub)
         of sfUntried:
           not s.over and s.on != to and s.tried != to
+        of sfBehind:
+          s.isBehind(to)
       if wanted:
         result = s
       release(s.lock)
       s = s.next
     if result != nil:
       discard result.refs.fetchAdd(1, moRelaxed)
+  release(l.lock)
+
+proc carryLater(l: RouteLease, to: RouteHandle) =
+  ## [ROUTE-LEASE R6; G1417] After a move to `to`: when a use tries again what is not there.
+  let s = l.nextSub(sfBehind, to)
+  if s == nil:
+    acquire(l.lock)
+    l.carryAt = Opt.none(uint64)
+    l.carryPause = 0
+    l.carryRefused = false
+    release(l.lock)
+    return
+  s.unref()
+  let t = l.now
+  acquire(l.lock)
+  let pause = max(l.carryPause, LeaseCarryPauseMs)
+  l.carryAt = Opt.some(msAfter(t.mono, pause))
+  l.carryPause = pause
+  if l.carryRefused:
+    l.carryPause = min(2 * pause, LeaseCarryPauseMaxMs)
+    l.carryRefused = false
+  release(l.lock)
+
+proc carryIfDue(l: RouteLease): bool =
+  ## [ROUTE-LEASE R6; G1417] A use tries again what is not on the current handle, once its
+  ## pause is over: a renewal that keeps the handle makes no replacement, so that alone
+  ## would leave it silent. True when there is something to tell. Before the use holds the
+  ## handle, on which the subscription is then made without a wait.
+  acquire(l.lock)
+  let waits = l.carryAt.isSome
+  release(l.lock)
+  if not waits:
+    return false
+  let t = l.now
+  acquire(l.lock)
+  if l.carryAt.isSome and t.mono >= l.carryAt.unsafeGet and not l.closed and
+      l.hasHandle(nil):
+    result = true
+    l.carryAt = Opt.none(uint64)
+    var s = l.subs
+    while s != nil:
+      acquire(s.lock)
+      if s.isBehind(l.current):
+        s.tried = nil
+      release(s.lock)
+      s = s.next
+    l.addTell(Tell(new: l.current))
   release(l.lock)
 
 # What the consumer is told (R6, R11, R12) -----------------------------------------------------
@@ -1689,6 +1774,7 @@ proc tellOne(l: RouteLease, x: Tell, mayWait: bool): bool =
       s.unref()
       if not done:
         return false
+    l.carryLater(x.new)
     acquire(l.lock)
     let hook = (if x.hook and not l.closed and l.mayCallLocked: l.onReplaced else: nil)
     release(l.lock)
@@ -1855,6 +1941,8 @@ proc acquireBlocking(
 ): Result[RouteHandle, InvocationFailure] =
   ## [ROUTE-LEASE R2, R4, R7] A handle for the use, which may block on a renewal or an
   ## open.
+  if l.carryIfDue():
+    l.tell(here = true)
   var waitedFor = 0'u64 # the replacement that this use waited for or ran
   var ran = false
   while true:
@@ -1951,6 +2039,7 @@ proc acquireHere(
         failure(ecNotReady, "the route lease is renewing its route")
       )
   release(l.lock)
+  discard l.carryIfDue()
   l.tell(here = true)
   l.sweep()
   if begins:
@@ -2247,9 +2336,13 @@ proc subscribe*[E](
   ## - `onEnd` hears the subscription's own end, once: the Runtime's (NOT_AUTHORISED when
   ##   the consumer may no longer receive the event), the SDK's (MODULE_ERROR), a
   ##   resubscription refused with a contract error (that code), or the lease's end (R11).
-  ##   A resubscription refused with NOT_AUTHORISED, NOT_READY or TRANSPORT_ERROR is tried
-  ##   again at the next replacement, and the old part goes on until its handle ends. A
-  ##   closed lease ends it without `onEnd`.
+  ##   A closed lease ends it without `onEnd`.
+  ## - A resubscription refused with NOT_AUTHORISED, NOT_READY or TRANSPORT_ERROR is tried
+  ##   again [G1417]: at the next replacement, and at a use of the lease after a pause of
+  ##   1 s, doubled each time up to 30 s. The old part goes on until its handle ends. After
+  ##   that a refusal ends the subscription when it is at least the fifth in a row and comes
+  ##   15 s or more after the first: `onEnd` hears its code, with a use each second after
+  ##   about 15 s.
   ## - An event may come twice at a replacement. Nothing is replayed, and a gap is possible
   ##   when the old session ended before the new part was made: read the state again where
   ##   that matters. A consumer that only listens calls `renewIfDue`.
