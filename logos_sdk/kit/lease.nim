@@ -1532,8 +1532,8 @@ func carryAgain(code: ErrorCode): bool =
   code == ecNotAuthorised or code == ecNotReady or code == ecTransport
 
 proc pumpOnHelper(arg: pointer) {.nimcall, gcsafe, raises: [].} =
-  ## With a reference to `s`, and one to its lease: the module's stop frees that without
-  ## its set's close, which waits for a handler.
+  ## With a reference to `s`, and one to its lease, so that neither goes while this runs,
+  ## whatever closes or stops beside it.
   let s = cast[ptr LeaseSubObj](arg)
   let l = s.lease
   s.pump()
@@ -2816,7 +2816,7 @@ proc finalLease(f: ptr Final) {.nimcall, gcsafe, raises: [].} =
   ## is left: nobody closed it, or a call or a use is still under way. After `holdLease`.
   ## Not on the module thread. The set's reference is not given up here: its close may run
   ## beside this, or come later, and has only a pointer. So a lease in a set that nobody
-  ## closes stays in memory with it.
+  ## closes stays in memory with it, and what it holds is not erased.
   let l = leaseOf(f)
   acquire(l.lock)
   l.moduleGone = true

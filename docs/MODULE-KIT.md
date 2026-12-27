@@ -361,7 +361,9 @@ let changes = ?lease.subscribe(MeterChangedEvent, onChanged, user = state)
   `onReplaced` and `onEnd` it waits for handlers as said above. These two run on the thread of a use of the
   lease, so make no use under a lock that a handler takes when one of them closes the lease. `onEnd` does not
   hear a close. No thread may still be closing a set, or making a lease on one, when `destroyModule` returns:
-  the module's stop does not wait for it, and frees what it works on.
+  the module's stop does not wait for it, and frees what it works on, such as the lock of the remote binding
+  below the set. Only the lease itself stays, until its set is closed. In a set that nobody closes it stays for
+  good, and what it holds, such as your request, is not erased.
 
 **In confined mode** nothing may block the module thread, so import `logos_sdk/kit/confinedlease`, which
 exports `kit/lease` and adds futures:
