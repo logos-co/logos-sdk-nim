@@ -2,7 +2,7 @@
 
 > **Audience:** module authors writing a Logos module in Nim, contributors to this SDK, and maintainers of `logos-core-nim` and `logosd-nim`, whose system modules are built with it.
 >
-> **Specification baseline:** logos-lips `draft/logos-core-module-specs` at `513c8faa` (the `logos-lips` flake input; `SpecRevision` comes from `logos-sdk-common`'s generated pins). Checked against `master` (`v0.3.0-rc`), which tracks `logos-sdk-common` `v0.2.0` (`2df183c9`).
+> **Specification baseline:** logos-lips `draft/logos-core-module-specs` at `91b1e4cd` (the `logos-lips` flake input; `SpecRevision` comes from `logos-sdk-common`'s generated pins). Checked against `master` (`v0.3.0-rc`), which tracks `logos-sdk-common` `v0.2.0` (`2df183c9`).
 >
 > **Companion documents:** [MODULE-KIT.md](MODULE-KIT.md) (the author's guide, exercised by a test), [STORAGE-FETCH.md](STORAGE-FETCH.md) (the `lcn.storage_fetch` contract), and `logos-sdk-common`'s `docs/ARCHITECTURE.md` and `docs/ROUTE-LEASE.md`.
 
@@ -93,7 +93,7 @@ From `logos-sdk-common` it takes the CBOR and commitment code, pins, INTERFACE a
 
 ## 2. Specification-to-Code Traceability
 
-All section headings below exist at `513c8faa`.
+All section headings below exist at `91b1e4cd`.
 
 | Specification | Sections | Implementation |
 |---|---|---|
@@ -204,7 +204,7 @@ Exported symbols are `logos_<module>_MODULE_<suffix>` and `logos_<module>_CALL_<
 
 ### Regeneration
 
-`nimble regen` (`tools/regen_sdk.nim`) rewrites every committed output. A test fails when any committed file, or `logos-sdk-common`'s committed `common_types.nim` and `rc_types.nim`, differs from what `lcn-gen` writes now, or lacks the "PROVISIONAL (spec 513c8faa)" stamp. Generated files opt out of nph, and `.gitattributes` forces LF because outputs compare byte for byte. `kit` writes its files one by one; `cddl`, `describe` and `exports` write all or nothing.
+`nimble regen` (`tools/regen_sdk.nim`) rewrites every committed output. A test fails when any committed file, or `logos-sdk-common`'s committed `common_types.nim` and `rc_types.nim`, differs from what `lcn-gen` writes now, or lacks the "PROVISIONAL (spec 91b1e4cd)" stamp. Generated files opt out of nph, and `.gitattributes` forces LF because outputs compare byte for byte. `kit` writes its files one by one; `cddl`, `describe` and `exports` write all or nothing.
 
 ---
 

@@ -526,7 +526,6 @@ suite "an unsubscription the binding refuses":
         endpointLen: csize_t,
         root: ptr ContractRoot,
         outBinding: ptr LogosRuntimeControlBinding,
-        outValidUntil: ptr uint64,
     ): LogosResult {.cdecl, gcsafe, raises: [].} =
       LogosResult(code: CErrorCode(ord(ecNotReady)))
 

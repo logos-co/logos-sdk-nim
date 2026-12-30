@@ -107,7 +107,6 @@ type
     calls*: array[MaxCalls, MockCall]
     prepared*: Atomic[int]
     peer*: ptr MockRc ## what `connect_remote` gives a binding to
-    admissionUntil*: uint64 ## of that binding, 0: none
 
 # Memory that lives until the program ends --------------------------------------------------
 
@@ -623,6 +622,16 @@ proc endSubscriptions*(h: ptr MockHandle, reason: ErrorCode) =
       h.subEndFn(s.id, CErrorCode(ord(reason)), h.subEndUser)
   h.rc.endPublish()
 
+proc endAdmission*(rc: ptr MockRc) =
+  ## [ROUTE-LEASE R11] The Runtime ends the admission: its routes are revoked, their
+  ## handles end, and a renewal and an open are refused.
+  for n in 1 .. rc.routes.load:
+    rc.revoked[n].store(true)
+  rc.establishCode.store(int32(ord(ecNotAuthorised)))
+  for k in 0 ..< rc.made.load:
+    if rc.handles[k].releases.load == 0:
+      endHandle(addr rc.handles[k], ecNotAuthorised)
+
 # The Runtime Control binding --------------------------------------------------------------
 
 proc rcOf(b: ptr LogosRuntimeControlBinding): ptr MockRc =
@@ -697,14 +706,12 @@ proc rcConnectRemote(
     endpointLen: csize_t,
     root: ptr ContractRoot,
     outBinding: ptr LogosRuntimeControlBinding,
-    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.cdecl, gcsafe, raises: [].} =
   let rc = rcOf(binding)
   rc.connects += 1
   if rc.peer == nil:
     return fail(int32(ord(ecNotReady)))
   outBinding[] = rc.peer.binding
-  outAdmissionValidUntil[] = rc.admissionUntil
   LogosResult()
 
 proc rcRelease(binding: ptr LogosRuntimeControlBinding) {.cdecl, gcsafe, raises: [].} =

@@ -620,11 +620,8 @@ proc endLocked(l: RouteLease, code: ErrorCode) =
     l.retired.add l.current
     l.current = nil
 
-proc refusalLocked(l: RouteLease, t: LeaseTime): Opt[InvocationFailure] =
-  ## What every use answers once the lease is over or closed. It finds the end that an
-  ## admission's deadline makes (R11).
-  if not l.isOver and not l.closed and l.term.over(t):
-    l.endLocked(ecNotAuthorised)
+proc refusalLocked(l: RouteLease): Opt[InvocationFailure] =
+  ## What every use answers once the lease is over or closed.
   if l.isOver:
     return Opt.some(overFailure(l.over))
   if l.closed:
@@ -879,9 +876,7 @@ proc applyLocked(l: RouteLease, fresh: RouteHandle, t: LeaseTime) =
     l.term.paused = false
   elif not j.onDemand:
     l.term.pause(t, failed = j.failed)
-  if l.term.over(t):
-    l.endLocked(ecNotAuthorised)
-  elif l.term.capped and j.reopen and not j.renewed and j.failed and
+  if l.gate != nil and l.gate.openAdmission and j.reopen and not j.renewed and j.failed and
       j.failure.code == int64(ord(ecNotAuthorised)) and
       l.routeRefusal == Opt.some(ecNotAuthorised) and l.current != nil and
       l.current.ended.isSome:
@@ -1952,7 +1947,7 @@ proc acquireBlocking(
     let t = l.now
     var done, begins = false
     acquire(l.lock)
-    let refusal = l.refusalLocked(t)
+    let refusal = l.refusalLocked()
     if refusal.isSome:
       result = Result[RouteHandle, InvocationFailure].err(refusal.unsafeGet)
       done = true
@@ -2009,7 +2004,7 @@ proc acquireHere(
   let t = l.now
   var begins = false
   acquire(l.lock)
-  let refusal = l.refusalLocked(t)
+  let refusal = l.refusalLocked()
   if refusal.isSome:
     result = Result[RouteHandle, InvocationFailure].err(refusal.unsafeGet)
   else:
@@ -2195,7 +2190,7 @@ proc routeId*(lease: RouteLease): string =
 
 proc expiresAt*(lease: RouteLease): Opt[uint64] =
   ## The end that the lease counts to, Unix milliseconds: the route's `expires_at`, or the
-  ## earlier end of a remote session or of an admission (R2). None when it knows none.
+  ## earlier end of a remote session (R2). None when it knows none.
   if lease.enter().isErr:
     return Opt.none(uint64)
   acquire(lease.lock)
@@ -2902,10 +2897,6 @@ proc newLease*(
   l.job.failure.clear()
   initLock(l.lock)
   initCond(l.changed)
-  if l.gate != nil and l.gate.admissionValidUntil > 0:
-    # [ROUTE-LEASE R11] None under Mutual Runtime Enrollment.
-    l.term.capped = true
-    l.term.cap = atWall(l.gate.admissionValidUntil, l.now)
   acquire(leasesLock)
   discard liveLeases.insert(l)
   release(leasesLock)

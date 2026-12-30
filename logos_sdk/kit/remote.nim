@@ -197,12 +197,21 @@ proc awaitReleases(reg: ptr Registry) =
       return
     sleep(2)
 
-proc connectRemoteImpl(
-    s: ModuleServices,
-    endpoint: openArray[byte],
-    expectedRoot: ContractRoot,
-    openAdmission: Opt[bool],
+func asksAdmission(endpoint: openArray[byte]): bool =
+  ## [IMPL] Whether `endpoint` asks for Open Admission: its `admission` is absent for
+  ## Mutual Runtime Enrollment [SPEC CAPABILITY AUTHORITY §3.7]. Bytes that do not
+  ## decode ask for nothing; the Runtime refuses them.
+  let v = decodeCbor(endpoint).valueOr:
+    return false
+  v.kind == ckMap and v.lookup("admission").isSome
+
+proc connectRemote*(
+    s: ModuleServices, endpoint: openArray[byte], expectedRoot: ContractRoot
 ): Result[RemoteBinding, RcFailure] =
+  ## [SPEC INTERFACE §5.2] A binding to the Runtime that `endpoint` names: one
+  ## deterministic-CBOR `logos.capability_authority.remote_binding_input`.
+  ## `expectedRoot` is the Runtime Control schema root its Hello and returned
+  ## vtable must carry. The Runtime's refusal keeps its code.
   let reg = s.remoteRegistry
   if reg == nil:
     return err(rcFailure(ecModule, "these services were not made by the kit's init"))
@@ -214,10 +223,9 @@ proc connectRemoteImpl(
     return err(rcFailure(ecModule, "out of memory for a remote binding"))
   g.dispatch = s.dispatcher
   g.registry = reg
-  # [SPEC INTERFACE §5.2; IFC-0501, IFC-0998]
+  # [SPEC INTERFACE §5.2; IFC-0501]
   g.binding.vtable = nil
   g.binding.state = nil
-  var validUntil = 0'u64
   var root = expectedRoot
   let p =
     if endpoint.len == 0:
@@ -225,20 +233,9 @@ proc connectRemoteImpl(
     else:
       cast[ptr UncheckedArray[uint8]](unsafeAddr endpoint[0])
   let r = local.vtable.connectRemote(
-    local, p, csize_t(endpoint.len), addr root, addr g.binding, addr validUntil
+    local, p, csize_t(endpoint.len), addr root, addr g.binding
   )
-  let shape =
-    if openAdmission.isSome:
-      connectRemoteShape(
-        g.binding.vtable, g.binding.state, validUntil, openAdmission.get
-      )
-    else:
-      OutputShape(
-        success: g.binding.vtable != nil and g.binding.state != nil,
-        failure:
-          g.binding.vtable == nil and g.binding.state == nil and validUntil == 0'u64,
-      )
-  let st = checkOutcome(r, shape)
+  let st = checkOutcome(r, connectRemoteShape(g.binding.vtable, g.binding.state))
   if st.isErr:
     # A failure or invalid output combination leaves no usable binding.
     freeGate(g)
@@ -252,35 +249,18 @@ proc connectRemoteImpl(
         shaped.error.code, "the remote binding fails the check: " & shaped.error.reason
       )
     )
-  g.admissionValidUntil = validUntil
+  g.openAdmission = asksAdmission(endpoint)
   register(reg, g)
   ok(RemoteBinding(gate: g))
 
 proc connectRemote*(
-    s: ModuleServices, endpoint: openArray[byte], expectedRoot: ContractRoot
-): Result[RemoteBinding, RcFailure] =
-  ## [SPEC INTERFACE §5.2] A binding to the Runtime that `endpoint` names: one
-  ## deterministic-CBOR `logos.capability_authority.remote_binding_input`.
-  ## `expectedRoot` is the Runtime Control schema root its Hello and returned
-  ## vtable must carry. The Runtime's refusal keeps its code.
-  connectRemoteImpl(s, endpoint, expectedRoot, Opt.none(bool))
-
-proc connectRemote*(
     s: ModuleServices, input: RemoteBindingInput, expectedRoot: ContractRoot
 ): Result[RemoteBinding, RcFailure] =
-  ## [SPEC INTERFACE §5.2] Connects using a typed `RemoteBindingInput`, checking
-  ## `out_admission_valid_until` (> 0 for Open Admission, 0 for Mutual Enrollment).
+  ## [SPEC INTERFACE §5.2] The same from a typed `RemoteBindingInput`.
   let bytes = encodeRemoteBindingInput(input).valueOr:
     return
       err(rcFailure(ecInvalidParams, "the binding input has no encoding: " & error))
-  connectRemoteImpl(s, bytes, expectedRoot, Opt.some(input.admission.isSome))
-
-proc admissionValidUntil*(rb: RemoteBinding): uint64 =
-  ## [SPEC INTERFACE §5.2] The verified Open Admission deadline (Unix ms) returned
-  ## by `connect_remote`, or `0` for Mutual Runtime Enrollment or an empty binding.
-  if rb.gate == nil:
-    return 0'u64
-  rb.gate.admissionValidUntil
+  connectRemote(s, bytes, expectedRoot)
 
 # Operations ----------------------------------------------------------------------------------
 

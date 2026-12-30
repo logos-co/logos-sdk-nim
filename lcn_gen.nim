@@ -1,5 +1,5 @@
 ## lcn-gen: the Logos Nim SDK code generator and canonical ABI CLI (INTERFACE §2,
-## §2.1-§2.3, §2.5, §3.2; C mapping revision 7; RUNTIME §13; DECISIONS G321,
+## §2.1-§2.3, §2.5, §3.2; C mapping revision 8; RUNTIME §13; DECISIONS G321,
 ## G341, G433, G464-G467, G600, G601).
 ##
 ## Keeps all Nim subcommands (`nim-common`, `nim`, `kit`, `calls`) and delegates

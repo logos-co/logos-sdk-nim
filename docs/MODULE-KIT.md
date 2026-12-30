@@ -384,8 +384,9 @@ exports `kit/lease` and adds futures:
 **Over a remote binding** (`connectRemote`, then `newRouteSet(binding)`), a lease ends with the binding (R11)
 and never gets a new admission by itself: connect again, make a new lease, and read your state again.
 
-- It ends with NOT_AUTHORISED when the admission's deadline is reached, or when a renewal and an open were both
-  refused and the handle has ended; with NOT_READY when the binding is released. Each subscription hears its
+- Under Open Admission it ends with NOT_AUTHORISED when a renewal and an open were both refused and the handle
+  has ended. The Runtimes keep an admission alive by themselves, and there is no deadline to ask for. It ends
+  with NOT_READY when the binding is released. Each subscription hears its
   `onEnd` first. When all of those have returned, the lease hears its own, once. Every later use answers the
   same code.
 - `release(binding)` does it all before it returns: it ends the leases, closes their routes, calls those

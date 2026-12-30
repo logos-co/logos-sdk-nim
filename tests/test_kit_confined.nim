@@ -2063,7 +2063,7 @@ suite "consumert: Subscription and PreparedCall misuse hardening [IMPL]":
     check rs.close().isOk
     check h.release().isOk
 
-suite "ifc.kit.confined: RC v5 schema_root and IC v2 admission caller [IMPL]":
+suite "ifc.kit.confined: RC v6 schema_root and IC v2 admission caller [IMPL]":
   setup:
     resetRuntime()
 

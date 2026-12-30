@@ -95,30 +95,6 @@ suite "route lease: what is left (ROUTE-LEASE R2, R3) [G1401, G1402]":
     discard t.take(true, atWall(Wall + 200_000, at(190_000)), at(190_000), fresh = true)
     check t.validity == 10_000
 
-  test "capped by an admission (R11) [G1403]":
-    var t = LeaseTerm(capped: true, cap: atWall(Wall + 100_000, at(0)))
-    check t.take(true, atWall(Wall + 60_000, at(0)), at(0), fresh = true)
-    check not t.atCap
-    check t.due(at(56_000), 0)
-    check t.take(true, atWall(Wall + 116_000, at(56_000)), at(56_000), fresh = false)
-    check t.left(at(56_000)) == 44_000
-    # At the cap nothing is due any more, whatever the deadline: no renewal can gain.
-    check t.atCap
-    check not t.due(at(99_000), 0)
-    check not t.due(at(99_000), 60_000)
-    check t.next(at(99_000), 0) == lsHandle
-    check t.next(at(99_000), 60_000) == lsShort
-    check not t.over(at(99_999))
-    check t.over(at(100_000))
-    # On either clock.
-    check t.over(LeaseTime(wall: Wall + 100_000, mono: Mono))
-    check t.over(LeaseTime(wall: Wall, mono: Mono + 100_000))
-    # A route without an end ends with the admission.
-    var u = LeaseTerm(capped: true, cap: atWall(Wall + 100_000, at(0)))
-    check u.take(false, LeaseLimit(), at(0), fresh = true)
-    check u.left(at(0)) == 100_000
-    check u.atCap
-
   test "a pause after a renewal without a gain [G1402]":
     var t = termOf(60_000)
     check t.next(at(56_000), 0) == lsRenew

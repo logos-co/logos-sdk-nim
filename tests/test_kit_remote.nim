@@ -10,6 +10,7 @@
 import std/[atomics, os, typedthreads]
 import unittest2
 import logos_sdk/kit/remote
+import logos_sdk_common/cbor
 import logos_sdk/codegen/kitrt
 import logos_sdk_common/testing/kitruntime
 import ./support/fakeremote
@@ -131,62 +132,48 @@ proc waitFor(cond: proc(): bool {.gcsafe, raises: [].}): bool =
     sleep(5)
 
 suite "kit/remote: the caller's duties of connect_remote (INTERFACE l.3885-3899)":
-  test "[IFC-0501] [IFC-0998] the output's two fields are null and out_admission_valid_until is 0 when connect_remote is called":
+  test "[IFC-0501] the output's two fields are null when connect_remote is called":
     let ctx = started()
     let rb = connectRemote(services, endpoint, Root)
     check rb.isOk
     check connects.load() == 1
     check nullOnEntry.load() == 1
-    check validUntilZeroOnEntry.load() == 1
-    check rb.get.admissionValidUntil == 0'u64
     kitDestroy(ctx, dispose)
 
-  test "[IFC-0997] [IFC-0998] [IMPL] typed RemoteBindingInput encodes deterministic CBOR, checks schema_root, and returns admissionValidUntil":
+  test "[IFC-0997] [IMPL] typed RemoteBindingInput encodes deterministic CBOR, and schema_root is checked":
     let ctx = started()
-    let tlsAddr = LogosNSRuntimeRemoteListenerAddress(
-      kind:
-        LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
-      arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
-        host: "127.0.0.1", port: 9443'u16, profile: "logos.remote.tls-tcp"
-      ),
+    func tls(profile: string): LogosNSRuntimeRemoteListenerAddress =
+      LogosNSRuntimeRemoteListenerAddress(
+        kind:
+          LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+        arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
+          host: "127.0.0.1", port: 9443'u16, profile: profile
+        ),
+      )
+
+    # `admission` is there for Open Admission only, and the bytes say so.
+    let mutual = RemoteBindingInput(
+      runtimeInstanceId: "rt-peer", address: tls("logos.remote.tls-tcp")
     )
-    let mutual = RemoteBindingInput(runtimeInstanceId: "rt-peer", address: tlsAddr)
-    let rbMutual = connectRemote(services, mutual, Root)
-    check rbMutual.isOk
-    check rbMutual.get.admissionValidUntil == 0'u64
-    # Mutual Enrollment fails MODULE_ERROR if a faulty Runtime returns nonzero valid_until.
-    admissionValidUntilOut = 1_700_000_000_000'u64
-    let badMutual = connectRemote(services, mutual, Root)
-    check badMutual.isErr and badMutual.error.code == ecModule
-    # Open Admission succeeds with nonzero valid_until and surfaces it.
-    let openAddr = LogosNSRuntimeRemoteListenerAddress(
-      kind:
-        LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
-      arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
-        host: "127.0.0.1", port: 9444'u16, profile: "logos.remote.open.tls-tcp"
-      ),
-    )
+    let openAddr = tls("logos.remote.open.tls-tcp")
     let openIn = RemoteBindingInput(
       runtimeInstanceId: "rt-open",
       address: openAddr,
       admission:
         Opt.some(LogosNSRuntimeExportReference(listener: openAddr, provider: "prov-1")),
     )
-    let rbOpen = connectRemote(services, openIn, Root)
-    check rbOpen.isOk
-    check rbOpen.get.admissionValidUntil == 1_700_000_000_000'u64
-    # Open Admission fails MODULE_ERROR if a faulty Runtime leaves valid_until at 0.
-    admissionValidUntilOut = 0'u64
-    let badOpen = connectRemote(services, openIn, Root)
-    check badOpen.isErr and badOpen.error.code == ecModule
+    for (input, open) in [(mutual, false), (openIn, true)]:
+      let sent = decodeCbor(encodeRemoteBindingInput(input).get).get
+      check sent.lookup("admission").isSome == open
+      check connectRemote(services, input, Root).isOk
     # Mismatched returned vtable.schema_root fails VERSION_MISMATCH without calling release.
     connectMode = cmWrongRoot
     let wrongRoot = connectRemote(services, endpoint, Root)
     check wrongRoot.isErr and wrongRoot.error.code == ecVersionMismatch
-    # Failure that dirties out_admission_valid_until fails MODULE_ERROR.
-    connectMode = cmRefuseDirtyValidUntil
-    let dirty = connectRemote(services, endpoint, Root)
-    check dirty.isErr and dirty.error.code == ecModule
+    # A failure that leaves half a binding fails MODULE_ERROR.
+    connectMode = cmRefuseHalf
+    let half = connectRemote(services, endpoint, Root)
+    check half.isErr and half.error.code == ecModule
     kitDestroy(ctx, dispose)
 
   test "[IFC-0503] each binding is released once: by its release, or by the kit before destroy returns":

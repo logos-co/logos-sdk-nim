@@ -16,8 +16,11 @@ when defined(posix):
   import logos_sdk_common/testing/freshthread # a thread that C made: POSIX only
 
 const
-  Admission = 150_000'u64 ## how long an admission lasts
-  Endpoint = [0xa0'u8]
+  Enrolled = @[0xa0'u8]
+    ## an endpoint without `admission`: Mutual Runtime Enrollment. The mock reads none.
+  Admitted = @[
+    0xa1'u8, 0x69, 0x61, 0x64, 0x6d, 0x69, 0x73, 0x73, 0x69, 0x6f, 0x6e, 0xa0
+  ] ## {"admission": {}}: Open Admission
   Denied = "NOT_AUTHORISED"
   Gone = "NOT_READY"
 
@@ -26,6 +29,7 @@ type
 
   Remote = object ## A consumer connected to `far`.
     confined: bool
+    endpoint: seq[byte]
     far, near: ptr MockRc
     inst: Instance ## a confined one
     ctx: ptr LogosModuleContext ## a plain one
@@ -62,7 +66,7 @@ proc noteFar(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
     cast[S](rc.hookUser).note(what)
 
 proc connect(r: var Remote) =
-  r.binding = connectRemote(r.services, Endpoint, rcSchema().root).expect("a binding")
+  r.binding = connectRemote(r.services, r.endpoint, rcSchema().root).expect("a binding")
   {.cast(gcsafe).}:
     bindings[ord(r.confined)] = r.binding
 
@@ -76,11 +80,7 @@ proc remote(confined: bool, admission = true): Remote =
   result.far = newMock()
   result.near = newMock()
   result.near.peer = result.far
-  result.near.admissionUntil =
-    if admission:
-      T0 + Admission
-    else:
-      0
+  result.endpoint = (if admission: Admitted else: Enrolled)
   if confined:
     result.inst = newInstance(result.near)
     result.services = result.inst.services
@@ -166,47 +166,48 @@ proc endOwn(h: ptr MockHandle) {.thread.} =
   h.endSubscriptions(ecTimeout)
 
 suite "route lease over a remote binding: the admission's end (ROUTE-LEASE R11)":
-  test "at its deadline, on either clock, told once":
+  test "no clock ends the lease: it goes on for as long as the Runtime renews the route":
+    # The Runtimes refresh their decisions by themselves [SPEC INTERFACE l.3947].
     for confined in [false, true]:
-      for byWall in [true, false]:
-        var r = remote(confined)
-        r.open()
-        # The renewal reaches the deadline, and from then on nothing is due.
-        r.far.wall.store(T0 + Validity - 1_000)
+      var r = remote(confined)
+      r.open()
+      for n in 1'u64 .. 20:
+        r.far.wall.store(T0 + n * (Validity - 1_000))
         check r.use() == 0
-        r.far.wall.store(T0 + 2 * Validity - 2_000)
-        check r.use() == 0
-        check r.s.lease.expiresAt == Opt.some(T0 + Admission)
-        r.far.wall.store(T0 + Admission - 1)
-        let before = r.asked
-        check r.use() == 0
-        check r.s.told.len == 0
-        if byWall:
-          r.far.wall.store(T0 + Admission)
-        else:
-          r.far.mono.store(1)
-        for _ in 0 ..< 3:
-          check r.use() == ord(ecNotAuthorised)
-        check r.s.told == @["subscription " & Denied, "lease " & Denied]
-        r.within(
-          proc(s: S) {.nimcall, gcsafe, raises: [].} =
-            must s.lease.isDone
-            must s.lease.handle().error.code == ecNotAuthorised
-            must s.lease.renewIfDue().error.code == ecNotAuthorised
-            must s.lease.leftMs.isNone
-            must s.lease.subscribe(MeterChangedEvent, seenEvent, user = s).error.code ==
-              ecNotAuthorised
-        )
-        check r.asked == before
-        # Its route is still the Runtime's until the lease closes.
-        check r.far.closes.load == 0
-        r.within(
-          proc(s: S) {.nimcall, gcsafe, raises: [].} =
-            must s.lease.close().isOk
-        )
-        check soon(r.far.closes.load == 1)
-        r.done()
-        check r.s.ended.load == 1 and r.s.subEnded.load == 1
+        check r.s.lease.expiresAt == Opt.some(T0 + n * (Validity - 1_000) + Validity)
+      check r.far.renews.load == 20 and r.far.establishes.load == 1
+      check r.far.made.load == 1 and r.s.told.len == 0
+      r.done()
+
+  test "told once, in order, and nothing is asked after it":
+    for confined in [false, true]:
+      var r = remote(confined)
+      r.open()
+      r.far.endAdmission()
+      check r.use() == ord(ecNotAuthorised)
+      let before = r.asked
+      for _ in 0 ..< 3:
+        check r.use() == ord(ecNotAuthorised)
+      check r.s.told == @["subscription " & Denied, "lease " & Denied]
+      r.within(
+        proc(s: S) {.nimcall, gcsafe, raises: [].} =
+          must s.lease.isDone
+          must s.lease.handle().error.code == ecNotAuthorised
+          must s.lease.renewIfDue().error.code == ecNotAuthorised
+          must s.lease.leftMs.isNone
+          must s.lease.subscribe(MeterChangedEvent, seenEvent, user = s).error.code ==
+            ecNotAuthorised
+      )
+      check r.asked == before
+      # Its route is still the Runtime's until the lease closes.
+      check r.far.closes.load == 0
+      r.within(
+        proc(s: S) {.nimcall, gcsafe, raises: [].} =
+          must s.lease.close().isOk
+      )
+      check soon(r.far.closes.load == 1)
+      r.done()
+      check r.s.ended.load == 1 and r.s.subEnded.load == 1
 
   test "after an end handler that runs already, of the subscription's own end":
     var r = remote(confined = false)
@@ -216,7 +217,7 @@ suite "route lease over a remote binding: the admission's end (ROUTE-LEASE R11)"
     var t: Thread[ptr MockHandle]
     createThread(t, endOwn, addr r.far.handles[0])
     check soon(inOwnEnd.load)
-    r.far.wall.store(T0 + Admission)
+    r.far.endAdmission()
     check r.use() == ord(ecNotAuthorised)
     check soon(r.s.ended.load == 1)
     joinThread(t)
@@ -317,7 +318,7 @@ suite "route lease over a remote binding: the release (ROUTE-LEASE R11)":
       )
       check soon(r.s.invalid.load == 2)
       check r.use() == 0
-      r.far.wall.store(T0 + Admission)
+      r.far.endAdmission()
       check r.use() == ord(ecNotAuthorised)
       check r.s.invalid.load == 4
       check r.far.releases.load == 0
@@ -342,7 +343,7 @@ suite "route lease over a remote binding: the release (ROUTE-LEASE R11)":
           if byRelease:
             check release(r.binding).isOk
           else:
-            r.far.wall.store(T0 + Admission)
+            r.far.endAdmission()
             check r.use() == ord(ecNotAuthorised)
           var ends: seq[string]
           for x in r.s.told:
@@ -365,7 +366,7 @@ suite "route lease over a remote binding: the release (ROUTE-LEASE R11)":
         s.note("done")
 
       asyncSpawn go(s)
-    r.far.wall.store(T0 + Admission)
+    r.far.endAdmission()
     check r.use() == ord(ecNotAuthorised)
     check soon(r.s.told.len == 5)
     check r.s.told ==
@@ -549,7 +550,7 @@ suite "route lease over a remote binding: the release (ROUTE-LEASE R11)":
     proc connects(r: ptr Remote) {.thread.} =
       kitEnter()
       {.cast(gcsafe).}:
-        must connectRemote(r.services, Endpoint, rcSchema().root).isOk
+        must connectRemote(r.services, r.endpoint, rcSchema().root).isOk
         must r.far.releases.load == 1
 
     let first = r.near.connects.load
@@ -804,11 +805,15 @@ proc moveThenAwaitGone(s: S) {.nimcall, gcsafe, raises: [].} =
   s.got.store(77)
   s.awaitGone()
 
+proc takeHandle(s: S) {.thread.} =
+  must s.lease.handle().isErr
+
 proc publishOne(rc: ptr MockRc) {.thread.} =
   rc.publish(1)
 
 var
   failing: Thread[ptr MockRc]
+  asking: Thread[S]
   heldClock: OwnedClock
 
 proc holdHandle(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
@@ -1018,7 +1023,7 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     r.far.hook = proc(rc: ptr MockRc, what: string) {.nimcall, gcsafe, raises: [].} =
       if what == "subscribe":
         rc.handles[0].addr.deliver(1, valid = false)
-        rc.wall.store(T0 + Admission)
+        rc.endAdmission()
         must cast[S](rc.hookUser).lease.handle().isErr
     let made = r.s.lease.subscribe(
       MeterChangedEvent,
@@ -1152,9 +1157,9 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
     discard r.s.lease.listen(r.s)
     r.s.inEvent = proc(s: S) {.nimcall, gcsafe, raises: [].} =
       if s.count == 1:
+        s.rc.endAdmission()
         discard s.lease.handle() # so that a thread of the lease's tells the end
     r.s.inSubEnd = awaitGone
-    r.far.wall.store(T0 + Admission)
     r.far.publish(1)
     check soon(r.s.told.len == 1)
     r.done(ownDestroy)
@@ -1215,10 +1220,17 @@ suite "route leases whose module is gone (ROUTE-LEASE R11, R12)":
   test "a confined module's is not told what was queued behind its destroy":
     var r = remote(confined = true)
     r.open()
-    r.far.wall.store(T0 + Admission)
+    r.far.endAdmission()
     r.done(
       proc(s: S) {.nimcall, gcsafe, raises: [].} =
-        must s.lease.handle().error.code == ecNotAuthorised
+        # A thread of the module's finds the end. The callbacks are for this one.
+        {.cast(gcsafe).}:
+          try:
+            createThread(asking, takeHandle, s)
+          except ResourceExhaustedError:
+            must(false)
+          joinThread(asking)
+        must s.lease.isDone
         s.ownDestroy()
     )
     check r.s.told == @["the module's destroy", "close_route", "release"]

@@ -9,8 +9,8 @@
 ##   milliseconds.
 ## - `LeaseLimit` is one moment on both clocks. What is left to it is the smaller
 ##   of the two [G1401].
-## - `LeaseTerm` holds the end the lease counts to, an admission's deadline that
-##   caps it [G1403], and the pause after a renewal that gained nothing [G1402].
+## - `LeaseTerm` holds the end the lease counts to, and the pause after a renewal
+##   that gained nothing [G1402].
 ## - `readRenewal` and `readOpen` read the Runtime's answers [G1400].
 
 {.push raises: [], gcsafe.}
@@ -46,9 +46,6 @@ type
   LeaseTerm* = object ## Plain data: it lives in a lease's C memory.
     ends*: bool ## false: the handle has no known end
     limit*: LeaseLimit ## that end
-    capped*: bool
-    cap*: LeaseLimit
-      ## an admission's deadline, which no renewal passes [SPEC RUNTIME l.2994]
     validity*: int64 ## what was left when the end was learned
     known*: bool ## an end, or that there is none, was learned
     paused*: bool
@@ -126,22 +123,14 @@ func left*(x: LeaseTerm, t: LeaseTime): int64 =
   else:
     NoLeaseEnd
 
-func over*(x: LeaseTerm, t: LeaseTime): bool =
-  ## [ROUTE-LEASE R11] The admission's deadline has passed on one of the clocks.
-  x.capped and x.cap.left(t) <= 0
-
-func atCap*(x: LeaseTerm): bool =
-  ## The end has reached that deadline: no renewal can gain anything.
-  x.capped and x.ends and x.limit.wall >= x.cap.wall
-
 func covers(left: int64, needsMs: uint64): bool =
   ## A deadline of zero is none.
   needsMs == 0 or (left > 0 and uint64(left) >= needsMs)
 
 func due*(x: LeaseTerm, t: LeaseTime, needsMs: uint64): bool =
-  ## [ROUTE-LEASE R2; G348] Never without an end [SPEC RUNTIME l.3102] or at the
-  ## cap; always with a validity of zero or less.
-  if not x.ends or x.atCap:
+  ## [ROUTE-LEASE R2; G348] Never without an end [SPEC RUNTIME l.3102];
+  ## always with a validity of zero or less.
+  if not x.ends:
     return false
   if x.validity <= 0:
     return true
@@ -172,26 +161,21 @@ func next*(x: LeaseTerm, t: LeaseTime, needsMs: uint64): LeaseStep =
 func take*(
     x: var LeaseTerm, ends: bool, limit: LeaseLimit, t: LeaseTime, fresh: bool
 ): bool =
-  ## Takes the end that an answer gave, not past the cap. `fresh`: of a new handle
+  ## Takes the end that an answer gave. `fresh`: of a new handle
   ## that is not beside a live one. True when it gained something: another end, with
   ## more left than before. The same end again moves nothing, so its validity stays
   ## what it was.
-  var to = limit
-  var known = ends
-  if x.capped:
-    to = (if ends: earliest(limit, x.cap) else: x.cap)
-    known = true
   let first = not x.known
   x.known = true
   let before = x.left(t)
-  let same = known == x.ends and (not known or to.wall == x.limit.wall)
+  let same = ends == x.ends and (not ends or limit.wall == x.limit.wall)
   if same and not fresh and not first:
     if x.ends:
-      x.limit.mono = min(x.limit.mono, to.mono)
+      x.limit.mono = min(x.limit.mono, limit.mono)
     return false
-  x.ends = known
-  x.limit = (if known: to else: LeaseLimit())
-  x.validity = (if known: to.left(t) else: 0'i64)
+  x.ends = ends
+  x.limit = (if ends: limit else: LeaseLimit())
+  x.validity = (if ends: limit.left(t) else: 0'i64)
   first or (not same and x.left(t) > before)
 
 func pause*(x: var LeaseTerm, t: LeaseTime, failed: bool) =
