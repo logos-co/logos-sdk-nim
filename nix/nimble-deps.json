@@ -15,8 +15,8 @@
     "url": "https://github.com/status-im/nim-http-utils"
   },
   "logos_sdk_common": {
-    "hash": "sha256-lyKu5XuY/wEAu/YrRxKZqQ+XZPX3LcQ2uXRiVSad6dA=",
-    "rev": "a82c8ac04092e17a6ccbec064eef80cd2a7a8bcb",
+    "hash": "sha256-Uif/MLZrvVMIdUUibJcXmqaCsgCNDAJGYpyz+cLfGaE=",
+    "rev": "c38d1503e55884950caa6f3179025ba713ceba78",
     "url": "https://github.com/logos-co/logos-sdk-common"
   },
   "results": {

@@ -389,6 +389,8 @@ and never gets a new admission by itself: connect again, make a new lease, and r
   with NOT_READY when the binding is released. Each subscription hears its
   `onEnd` first. When all of those have returned, the lease hears its own, once. Every later use answers the
   same code.
+- It can end so while the admission lives: your own Runtime may not use the remote one for a while, and the
+  route runs out meanwhile. The lease cannot tell the two apart. Connect again: an admission that lives is shared.
 - `release(binding)` does it all before it returns: it ends the leases, closes their routes, calls those
   callbacks, waits for what still runs, and gives the binding back. It is refused inside a callback of the
   binding or of a lease over it, and on a module thread while it would have to wait: there, use

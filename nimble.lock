@@ -86,7 +86,7 @@
     },
     "logos_sdk_common": {
       "version": "0.2.0",
-      "vcsRevision": "a82c8ac04092e17a6ccbec064eef80cd2a7a8bcb",
+      "vcsRevision": "c38d1503e55884950caa6f3179025ba713ceba78",
       "url": "https://github.com/logos-co/logos-sdk-common",
       "downloadMethod": "git",
       "dependencies": [
@@ -95,7 +95,7 @@
         "unittest2"
       ],
       "checksums": {
-        "sha1": "6cb2e79629293a2b42306205272613084f83e741"
+        "sha1": "963c887c59b1ee94af112e65bce92ad627b43edd"
       }
     }
   },
