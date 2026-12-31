@@ -183,7 +183,7 @@ proc register*(r: pointer, g: ptr Gate) =
 # Operations on a gate ------------------------------------------------------------------
 
 proc beginGate*(g: ptr Gate, own = false): bool =
-  ## [SPEC INTERFACE l.3957, l.3960; IFC-0505, IFC-0507] One operation on the gate's binding begins.
+  ## [SPEC INTERFACE l.3953, l.3956; IFC-0505, IFC-0507] One operation on the gate's binding begins.
   ## False once its release has begun, except for the release's `own` ones, which
   ## come before the Runtime's. A nil gate is the instance's own binding, which is
   ## never released. Pair with `endGate`.

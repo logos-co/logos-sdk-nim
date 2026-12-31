@@ -199,8 +199,8 @@ proc awaitReleases(reg: ptr Registry) =
 
 func asksAdmission(endpoint: openArray[byte]): bool =
   ## [IMPL] Whether `endpoint` asks for Open Admission: its `admission` is absent for
-  ## Mutual Runtime Enrollment [SPEC CAPABILITY AUTHORITY §3.7]. Bytes that do not
-  ## decode ask for nothing; the Runtime refuses them.
+  ## Mutual Runtime Enrollment [SPEC RUNTIME l.2818]. Bytes that do not decode ask for
+  ## nothing; the Runtime refuses them.
   let v = decodeCbor(endpoint).valueOr:
     return false
   v.kind == ckMap and v.lookup("admission").isSome
@@ -574,7 +574,7 @@ proc releaseThere(rb: RemoteBinding): Result[void, RcFailure] =
   deinitLock(w.lock)
 
 proc release*(rb: RemoteBinding): Result[void, RcFailure] =
-  ## [SPEC INTERFACE l.3955-3961; IFC-0503, IFC-0505 to IFC-0507; ROUTE-LEASE R11]
+  ## [SPEC INTERFACE l.3951-3957; IFC-0503, IFC-0505 to IFC-0507; ROUTE-LEASE R11]
   ## Ends the binding, once: new operations are refused from now on; the leases of
   ## each route set over it end, and their consumer hears it (NOT_READY); each such
   ## set is emptied, and answers NOT_READY from then on, though its owner still

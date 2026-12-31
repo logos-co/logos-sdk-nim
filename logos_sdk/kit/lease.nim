@@ -705,7 +705,7 @@ proc ask[R](
 proc jobParams(l: RouteLease, reopen: var bool): Result[seq[byte], InvocationFailure] =
   ## [ROUTE-LEASE R4; G339] The first open has the caller's key, or a fresh one when it
   ## gave none; every later open and every renewal a fresh one [SPEC RUNTIME
-  ## l.3310-3320].
+  ## l.3320-3330].
   var key, route: string
   acquire(l.lock)
   reopen = l.job.reopen
@@ -804,7 +804,7 @@ proc readRenewed(
   else:
     let code = r.unsafeError.code
     plan.failure = Opt.some(r.unsafeError)
-    # [ROUTE-LEASE R4; G1408; SPEC RUNTIME l.2840] A refusal alone does not say that the
+    # [ROUTE-LEASE R4; G1408; SPEC RUNTIME l.2850] A refusal alone does not say that the
     # route ended. [ROUTE-LEASE R7; G1413] Nor does a call that this SDK refused in a
     # handler of the route: that handle lives.
     let refused = asked and (code == ecNotAuthorised or code == ecNotReady)
@@ -880,7 +880,7 @@ proc applyLocked(l: RouteLease, fresh: RouteHandle, t: LeaseTime) =
       j.failure.code == int64(ord(ecNotAuthorised)) and
       l.routeRefusal == Opt.some(ecNotAuthorised) and l.current != nil and
       l.current.ended.isSome:
-    # [ROUTE-LEASE R11; SPEC RUNTIME l.2840, l.2999] Both refused, and the handle's end
+    # [ROUTE-LEASE R11; SPEC RUNTIME l.2850, l.3009] Both refused, and the handle's end
     # reported: an admission that ends closes its sessions. The two refusals alone prove
     # nothing.
     l.endLocked(ecNotAuthorised)
@@ -2511,7 +2511,7 @@ proc closeOnHelper(arg: pointer) {.nimcall, gcsafe, raises: [].} =
 
 proc closeByName(l: RouteLease, route: string) =
   ## [ROUTE-LEASE R11] Closes a route, counted in `closeCalls` already, by its name: until
-  ## then it keeps an admission alive [SPEC RUNTIME l.2988]. On a thread that may not block
+  ## then it keeps an admission alive [SPEC RUNTIME l.2997]. On a thread that may not block
   ## it is a prepared call that nobody waits for.
   let confined = onConfinedThread()
   if not confined and not insideBindingEnd(l.rc):

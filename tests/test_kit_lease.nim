@@ -263,7 +263,7 @@ suite "route lease: opens and renewals (ROUTE-LEASE R1-R4)":
     check r.rc.establishes.load == 2
     r.done()
 
-  test "what a renewal says of the session [SPEC RUNTIME l.3598-3643]":
+  test "what a renewal says of the session [SPEC RUNTIME l.3608-3654]":
     let r = rig()
     check r.lease.read == 0
     r.rc.session.store(seContinued)

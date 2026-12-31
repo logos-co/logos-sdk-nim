@@ -3,7 +3,7 @@
 ## completes, or that complete by themselves.
 ##
 ## A route ends at its `expires_at`, after which a renewal is refused NOT_AUTHORISED [SPEC
-## RUNTIME l.3332]; a closed one is refused NOT_READY. Each `materialize_route` makes a
+## RUNTIME l.3342]; a closed one is refused NOT_READY. Each `materialize_route` makes a
 ## handle of its own, which answers `meter.read` with its own number, so a test sees which
 ## handle served a call.
 ##

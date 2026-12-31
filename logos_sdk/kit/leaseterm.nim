@@ -128,7 +128,7 @@ func covers(left: int64, needsMs: uint64): bool =
   needsMs == 0 or (left > 0 and uint64(left) >= needsMs)
 
 func due*(x: LeaseTerm, t: LeaseTime, needsMs: uint64): bool =
-  ## [ROUTE-LEASE R2; G348] Never without an end [SPEC RUNTIME l.3102];
+  ## [ROUTE-LEASE R2; G348] Never without an end [SPEC RUNTIME l.3112];
   ## always with a validity of zero or less.
   if not x.ends:
     return false
@@ -214,7 +214,7 @@ func readRenewal*(
     result.limit = atWall(resp.route.expires_at.unsafeGet, at.now)
   let keepOrMake = (if at.gone: ldMake else: ldKeep)
   if resp.session.isNone:
-    # [SPEC RUNTIME l.3588, l.3622] The same Runtime: applied to the live handles,
+    # [SPEC RUNTIME l.3598, l.3633] The same Runtime: applied to the live handles,
     # "without replacing either".
     result.what = keepOrMake
     result.moves = true
@@ -223,7 +223,7 @@ func readRenewal*(
     return
   case resp.session.unsafeGet.kind
   of logos_NS_runtime_control_Renewal_session_continued:
-    # [SPEC RUNTIME l.3614-3616, l.3640-3643]
+    # [SPEC RUNTIME l.3624-3626, l.3651-3654]
     let c =
       resp.session.unsafeGet.arm_logos_NS_runtime_control_Renewal_session_continued
     if at.revision.isSome and c.revision <= at.revision.unsafeGet:
@@ -242,7 +242,7 @@ func readRenewal*(
   of logos_NS_runtime_control_Renewal_session_not_continued:
     if resp.route.invocation.isNone:
       failed("the remote session was not continued")
-    # [SPEC RUNTIME l.3602-3604] The Runtime answers this as long as an earlier
+    # [SPEC RUNTIME l.3612-3614] The Runtime answers this as long as an earlier
     # exchange is pending: one new handle after the first such answer, not one after
     # each.
     if not at.gone and at.afterDescriptor:
@@ -261,7 +261,7 @@ func readOpen*(
 ): LeasePlan =
   ## The meaning of an `establish_route` that succeeded, for one route.
   if resp.continuations.len > 0:
-    # [SPEC RUNTIME l.3236] Module-facing responses have none.
+    # [SPEC RUNTIME l.3246] Module-facing responses have none.
     result.failure =
       Opt.some(failure(ecModule, "establish_route returned continuations"))
     return
